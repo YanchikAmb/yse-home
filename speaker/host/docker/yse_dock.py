@@ -13,6 +13,7 @@ APP = PKG_HOST if (PKG_HOST / "yse_talk.py").is_file() else STORE / "app"
 UNITS = STORE / "run" / "units"
 RESTART = STORE / "run" / "restart"
 VENV = Path("/storage/yse-mww/trainer/.venv/bin/python")
+TRAIN_READY = Path("/storage/yse-mww/trainer/.yse-ready")
 children = {}
 stop_all = False
 
@@ -72,7 +73,7 @@ def specs():
     base["PYTHONUNBUFFERED"] = "1"
     base["YSE_DOCKER"] = "1"
     found.append(("yse-discover.service", [sys.executable, "-u", str(APP / "yse_discover.py")], base, None))
-    if VENV.is_file():
+    if TRAIN_READY.is_file() and VENV.is_file():
         train = base.copy()
         train["TF_CPP_MIN_LOG_LEVEL"] = "2"
         found.append((
@@ -89,7 +90,7 @@ def specs():
         found.append(("yse-talk@%s.service" % sid, [sys.executable, "-u", str(APP / "yse_talk.py")], env, None))
         found.append(("yse-music@%s.service" % sid, [sys.executable, "-u", str(APP / "yse_music.py")], env, None))
         found.append(("yse-sat@%s.service" % sid, [sys.executable, "-u", str(APP / "yse_sat.py")], env, None))
-        if VENV.is_file():
+        if TRAIN_READY.is_file() and VENV.is_file():
             wake = env.copy()
             wake["CUDA_VISIBLE_DEVICES"] = ""
             wake["TF_CPP_MIN_LOG_LEVEL"] = "2"

@@ -20,4 +20,5 @@ if ! "$T/.venv/bin/python" -c "import tensorflow, pymicro_features" >/dev/null 2
     "microwakeword @ git+https://github.com/kahrendt/microWakeWord.git@a70bd740d4e79ee8a8bb3db843fe862b88d5d6b0" \
     pymicro-features==2.0.2 pyyaml scipy tqdm audiomentations datasets
 fi
+touch "$T/.yse-ready"
 echo TRAIN-VENV-OK

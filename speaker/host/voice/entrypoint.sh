@@ -2,6 +2,10 @@
 # Первый запуск собирает окружение голоса в томе и кладёт голоса из репозитория.
 set -e
 mkdir -p /voice/app /voice/models /voice/rvc /voice/cache/tmp
+if ! command -v curl >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends ca-certificates curl
+fi
 for name in jarvis vihrov; do
   src=/opt/yse/models/voice/$name/$name.pth
   dst=/voice/rvc/$name/$name.pth
