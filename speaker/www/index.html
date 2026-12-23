@@ -9,11 +9,16 @@
   html, body { height: 100%; overflow: hidden; }
   body { margin: 0; font: 14px/1.35 "Segoe UI", sans-serif; background: #e7f2fb; color: #16324a; }
   main { box-sizing: border-box; height: 100%; max-width: 1180px; margin: 0 auto; padding: 10px 12px; display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; }
-  header { display: flex; gap: 8px; align-items: center; }
+  header { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+  .head { display: flex; gap: 8px; align-items: center; }
   h1 { font-size: 20px; margin: 0; color: #145ea8; }
   header input { width: 180px; margin: 0; }
-  .board { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 1fr); gap: 8px; }
-  section { min-height: 0; background: #fff; border: 1px solid #b9d7f0; border-radius: 12px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tabs button { background: #fff; color: #145ea8; border: 1px solid #8eb7e0; }
+  .tabs button.on { background: #1d6fbf; color: #fff; border-color: #1d6fbf; }
+  .board { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  section { min-height: 0; overflow: auto; background: #fff; border: 1px solid #b9d7f0; border-radius: 12px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .tab[hidden] { display: none !important; }
   .side { overflow: auto; }
   .side > .frame { flex: 0 0 auto; }
   h2 { font-size: 15px; margin: 0; color: #145ea8; }
@@ -85,29 +90,47 @@
 <body>
 <main>
   <header>
-    <h1>Колонка</h1>
-    <p id="clock" class="now">—</p>
-    <input id="token" name="yse-panel-key" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" readonly placeholder="ключ панели" aria-label="Ключ панели">
-    <button id="save-token" type="button">Открыть</button>
-    <p id="msg" class="err"></p>
+    <div class="head">
+      <h1>Колонка</h1>
+      <p id="clock" class="now">—</p>
+      <input id="token" name="yse-panel-key" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" readonly placeholder="ключ панели" aria-label="Ключ панели">
+      <button id="save-token" type="button">Открыть</button>
+      <button id="save" type="button">Сохранить</button>
+      <p id="msg" class="err"></p>
+    </div>
+    <div class="tabs" role="tablist">
+      <button type="button" class="on" data-tab="now" aria-selected="true">Сейчас</button>
+      <button type="button" data-tab="music" aria-selected="false">Музыка</button>
+      <button type="button" data-tab="alarm" aria-selected="false">Будильники</button>
+      <button type="button" data-tab="voice" aria-selected="false">Голос</button>
+      <button type="button" data-tab="home" aria-selected="false">Дом</button>
+    </div>
   </header>
   <div class="board locked">
-    <section>
-      <div class="row">
-        <h2 class="grow">Сети рядом</h2>
-        <button id="rescan" class="ghost" type="button">Обновить</button>
-      </div>
-      <div id="nets" class="nets"></div>
-      <div class="row" style="margin-top:8px">
-        <input id="wpsk" class="grow" type="password" maxlength="63" autocomplete="new-password" placeholder="пароль выбранной сети" aria-label="Пароль сети">
-        <button id="wifi" class="danger" type="button">Подключить</button>
-      </div>
-      <label class="row"><input id="bt" type="checkbox"> Гарнитура: звук и микрофон для телефона или компьютера</label>
+    <section class="tab" id="tab-now">
       <p id="board" class="mark"></p>
+      <div class="row">
+        <label class="grow" for="volume">Громкость</label>
+        <span id="vol-n" class="mark">10%</span>
+      </div>
+      <input id="volume" type="range" min="0" max="100" value="10">
+      <div class="pair">
+        <button id="eq-open" class="ghost" type="button">Эквалайзер</button>
+        <button id="msg-open" class="ghost" type="button">Сообщение</button>
+      </div>
+      <div class="frame">
+        <h2>Слышит</h2>
+        <p id="heard">После слова здесь будет фраза</p>
+      </div>
+      <h2>Команда</h2>
       <textarea id="cmd-text" maxlength="300" rows="2" placeholder="Команда, как голосом: включи свет" aria-label="Команда"></textarea>
       <button id="cmd-send" type="button">Отправить команду</button>
+      <h2>Озвучить</h2>
       <textarea id="say-text" maxlength="300" rows="2" placeholder="Текст, который колонка произнесёт выбранным голосом" aria-label="Озвучить"></textarea>
       <button id="say-send" class="ghost" type="button">Озвучить</button>
+    </section>
+    <section class="tab" id="tab-alarm" hidden>
+      <h2>Будильники</h2>
       <div id="alarms"></div>
       <div class="row alarm-set">
         <input id="alarm-time" type="time" aria-label="Время будильника">
@@ -147,20 +170,23 @@
         <button id="alarm-find" class="ghost" type="button">Найти</button>
       </div>
       <div id="alarm-hits"></div>
-      <div class="face">
-        <div class="row">
-          <label class="grow" for="volume">Громкость</label>
-          <span id="vol-n" class="mark">10%</span>
-        </div>
-        <input id="volume" type="range" min="0" max="100" value="10">
-        <div class="pair">
-          <button id="eq-open" class="ghost" type="button">Эквалайзер</button>
-          <button id="msg-open" class="ghost" type="button">Сообщение</button>
-        </div>
-        <div class="row">
-          <label class="grow"><input id="ring" type="checkbox" checked> Кольцо</label>
-          <input id="ring-color" type="color" value="#3aa0ff" aria-label="Цвет кольца">
-        </div>
+    </section>
+    <section class="tab" id="tab-home" hidden>
+      <div class="row">
+        <h2 class="grow">Сети рядом</h2>
+        <button id="rescan" class="ghost" type="button">Обновить</button>
+      </div>
+      <div id="nets" class="nets"></div>
+      <div class="row" style="margin-top:8px">
+        <input id="wpsk" class="grow" type="password" maxlength="63" autocomplete="new-password" placeholder="пароль выбранной сети" aria-label="Пароль сети">
+        <button id="wifi" class="danger" type="button">Подключить</button>
+      </div>
+      <label class="row"><input id="bt" type="checkbox"> Гарнитура: звук и микрофон для телефона или компьютера</label>
+      <p class="meta">Голосом «включи блютуз» колонка только играет музыку. Галочка добавляет микрофон.</p>
+      <div class="row">
+        <label class="grow"><input id="ring" type="checkbox" checked> Кольцо</label>
+        <input id="ring-color" type="color" value="#3aa0ff" aria-label="Цвет кольца">
+      </div>
         <div class="row">
           <label class="grow" for="ring-bright">Яркость</label>
           <span id="bright-n" class="mark">160</span>
@@ -177,7 +203,6 @@
           <option value="aurora">Сияние</option>
           <option value="twinkle">Мерцание</option>
         </select>
-        <label class="row"><input id="wake-sound" type="checkbox" checked> Звук на слово</label>
         <label class="row"><input id="lamp" type="checkbox"> Светильник</label>
         <div class="row">
           <input id="lamp-color" type="color" value="#ffd8a8" aria-label="Цвет светильника">
@@ -185,9 +210,10 @@
           <span id="lamp-n" class="mark">180</span>
         </div>
         <input id="lamp-bright" type="range" min="1" max="255" value="180">
-      </div>
+      <h2>Home Assistant</h2>
+      <p id="ha-state" class="meta">Проверяю…</p>
     </section>
-    <section class="side">
+    <section class="tab" id="tab-voice" hidden>
       <h2>Нейросеть</h2>
       <select id="nn-kind" aria-label="Нейросеть">
         <option value="">Не выбрана</option>
@@ -254,16 +280,15 @@
         <p class="meta grow">Слово можно доучить на голосах семьи и звуке дома.</p>
         <button id="train-open" class="ghost" type="button">Обучить</button>
       </div>
-      <div class="frame">
-        <h2>Слышит</h2>
-        <p id="heard">После слова здесь будет фраза</p>
-      </div>
+      <label class="row"><input id="wake-sound" type="checkbox" checked> Звук на слово</label>
       <h2>Характер</h2>
       <textarea id="persona" maxlength="3000" rows="10" placeholder="Как говорить: коротко, спокойно, по делу" aria-label="Характер"></textarea>
       <h2>Голоса</h2>
       <p id="voices-state" class="meta">Скажите «Джарвис, запомни мой голос» или нажмите «Познакомиться».</p>
       <div id="voices"></div>
       <button id="voice-enroll" class="ghost" type="button">Познакомиться</button>
+    </section>
+    <section class="tab" id="tab-music" hidden>
       <h2>Яндекс Музыка</h2>
       <p id="music-state" class="meta">Сначала человек входит один раз со своего телефона.</p>
       <div id="people"></div>
@@ -288,9 +313,6 @@
         <h2>Текст песни</h2>
         <pre id="lyrics"></pre>
       </div>
-      <h2>Home Assistant</h2>
-      <p id="ha-state" class="meta">Проверяю…</p>
-      <button id="save" type="button">Сохранить</button>
     </section>
   </div>
 </main>
@@ -380,6 +402,23 @@ const voiceCustom = document.getElementById("voice-custom");
 const netsEl = document.getElementById("nets");
 const knownVoices = ["alisa", "dmitry", "svetlana", "own:jarvis", "own:jarvis_new", "own:vihrov", "own:baya", "own:eugene"];
 const board = document.querySelector(".board");
+function showTab(name) {
+  const buttons = document.querySelectorAll(".tabs button");
+  let known = false;
+  buttons.forEach((button) => { if (button.dataset.tab === name) known = true; });
+  if (!known) name = "now";
+  buttons.forEach((button) => {
+    const on = button.dataset.tab === name;
+    button.classList.toggle("on", on);
+    button.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.querySelectorAll(".tab").forEach((el) => { el.hidden = el.id !== "tab-" + name; });
+  try { localStorage.setItem("yse-tab", name); } catch (e) {}
+}
+document.querySelectorAll(".tabs button").forEach((button) => {
+  button.addEventListener("click", () => showTab(button.dataset.tab));
+});
+try { showTab(localStorage.getItem("yse-tab") || "now"); } catch (e) { showTab("now"); }
 let selected = "";
 let current = "";
 let savedKey = "";
@@ -880,17 +919,17 @@ document.getElementById("msg-send").addEventListener("click", () => {
   const text = document.getElementById("msg-text").value.replace(/\s+/g, " ").replace(/["'\\]/g, "").trim();
   if (!text) { msgState.textContent = "Напишите текст."; return; }
   if (!msgTo.value) { msgState.textContent = "Выберите колонку."; return; }
-  msgState.textContent = "Отправляю…";
+  msgState.textContent = "Жду, пока колонка договорит…";
   api("/api/message", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({to: msgTo.value, text})
   }).then((data) => {
     if (data.ok) {
-      msgState.textContent = "Отправлено.";
+      msgState.textContent = "Передано.";
       document.getElementById("msg-text").value = "";
     } else if (data.failed && data.failed.length) {
-      msgState.textContent = "Не ответила колонка: " + data.failed.join(", ") + ".";
+      msgState.textContent = "Не получилось: " + data.failed.join(", ") + ".";
     } else {
       msgState.textContent = "Не отправилось.";
     }

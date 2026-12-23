@@ -20,7 +20,7 @@ import threading
 import time
 import numpy as np
 
-SPEAKER = os.environ.get("YSE_SPEAKER", "192.168.209.114")
+SPEAKER = os.environ.get("YSE_SPEAKER", "")
 HOST = os.environ.get("YSE_HOST", "127.0.0.1")
 BASE = int(os.environ.get("YSE_BASE", "18805"))
 WS_HOST = os.environ.get("YSE_VQE_WS_BIND", "0.0.0.0")

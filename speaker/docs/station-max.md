@@ -8,6 +8,23 @@
 
 Сервер тот же: `yse-wake`, `yse-talk`, `yse-music`, сторож `yse-max-autoroot@комната`, по желанию спутник Wyoming и компонент Home Assistant. В окружении этой колонки обязательно `YSE_PLAY=http`: при такой настройке установщик сам включает сторож. Сервер на колонку по SSH не ходит, пока сторож один раз на новое включение не поднимет root. Колонка сама шлёт звук и забирает ответ.
 
+## Постоянный root (lite, без reader4 на каждой загрузке)
+
+На прошивке `5000000896` после **одного** успешного reader4 можно дописать в `/product/build.prop` поля `ro.debuggable=1` и `service.adb.root=1` (маркер `yse_persistent_root_lite`), положить скрипт `/data/yse/station_boot_fb.sh` и после перезагрузки поднимать экран и кольцо через **`adb root`** и этот скрипт — без повторного эксплойта. Полный набор userdebug/permissive из [root-max](https://hackalice.me/recipes/root-max/) на retail Максе не использовать: риск заводского сброса.
+
+Установка с рабочей станции (колонка онлайн, OTA на стенде на паузе):
+
+```text
+python _global_cursor_scripts/yse_max_persistent_root.py preflight 192.168.209.116
+python _global_cursor_scripts/yse_max_persistent_root.py apply 192.168.209.116
+```
+
+`apply` один раз гоняет reader4 с `speaker/host/station_max_persist_product.sh`, перезагружает колонку и проверяет `adb root`. Сторож `station_max_autoroot_watchdog.py` после патча на uptime ≥120 с идёт по пути **adb root + boot_fb**, reader4 — только если lite ещё не стоит или `adb root` не сработал.
+
+На **0896** допись в `/product/build.prop` под reader4 может **не переживать reboot** (dm-verity / `ro.debuggable` остаётся `0`, `adb root` — *production builds*). Практичный режим YSE: сторож **один reader4 ~5 мин** после включения с `station_max_as_payload.sh` (экран и кольцо). Файл `/data/yse/persistent_lite.done` и ветка **adb root** в стороже включаются, когда `getprop ro.debuggable` станет `1` после успешного persist (или ручного userdebug по [root-max](https://hackalice.me/recipes/root-max/) — отдельный риск).
+
+Откат: бэкап `/data/yse/product_build.prop.bak` восстанавливают вручную под reader4; без бэкапа — только OTA/сервис.
+
 Сторож и исходники `reader4` входят в этот репозиторий: `speaker/host/station_max_autoroot_watchdog.py`, payload `speaker/host/station_max_as_payload.sh`, unit `speaker/install/units/yse-max-autoroot@.service`, исходники `speaker/s905x2-root`, бинарники dropbear `speaker/host/dropbear`. Установщик копирует исходники в `/storage/yse/s905x2-root`, а dropbear в `/storage/yse/dropbear`. Чужой git для этого не нужен. `reader4` запускается отдельно от сессии ADB: обрыв связи его не убивает. Payload открывает приложению матрицу и кольцо. Сборка требует Android NDK r26d: если его нет, установщик качает официальный архив в `/storage/yse/android-ndk-r26d`. Эти исходники собраны под прошивку Макса `5000000896`. Другая сборка ими не рутится. Другие пути задаются переменными `YSE_AUTOROOT_ROOT`, `YSE_AUTOROOT_NDK`, `YSE_AUTOROOT_LOCK`, `YSE_AUTOROOT_KEY`. Лицензия исходников root — MIT, файл `speaker/s905x2-root/LICENSE`.
 
 Приложение знает адрес сервера и базовый порт константами `HOST` и `BASE` в `Web.java`. Приложенный к релизу APK собран на `192.168.209.50` и базу `18805`. Для другого дома константы меняют и APK собирают заново.

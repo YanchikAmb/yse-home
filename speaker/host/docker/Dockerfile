@@ -3,7 +3,7 @@ ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 DEBIAN_FRONTEND=noninteractive
 RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        adb ca-certificates curl docker.io git build-essential \
+        adb ca-certificates curl docker.io ffmpeg git build-essential \
         gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
         iproute2 openssh-client sudo unzip \
     && rm -rf /var/lib/apt/lists/*

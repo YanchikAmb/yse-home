@@ -147,6 +147,10 @@ def apply_probe(ip: str, platform: str, page_key: str, shell: bool) -> dict:
         if platform:
             row["platform"] = platform
             row["title"] = TITLES.get(platform, platform)
+            rows = [
+                item for item in rows
+                if item is row or item.get("ip") or item.get("platform") != platform
+            ]
         row["shell"] = bool(shell)
         if page_key:
             row["page_key"] = page_key

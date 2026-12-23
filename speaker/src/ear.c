@@ -51,6 +51,7 @@ static void publish_hear(const char *text) {
 }
 
 static void beep(void);
+static int setting_on(const char *name);
 
 static void on_stop(int signo) {
     (void)signo;
@@ -1118,7 +1119,9 @@ static void on_audio(const uint8_t *data, int len, void *handle) {
                 block_until = now + 2;
                 heard = 1;
                 light_cmd("listening");
-                beep();
+                if (setting_on("wake.sound")) {
+                    beep();
+                }
                 printf("wake %s\n", wake_word);
                 fflush(stdout);
             }

@@ -94,12 +94,15 @@ def _say(ip, msg):
 
 
 def _adb_probe(ip):
-    """Макс: приложение debuggable, ключ лежит в files/token. SSH у него нет."""
-    if not _port(ip, 5555):
-        subprocess.run([ADB, "connect", "%s:5555" % ip], stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, timeout=20)
+    """Макс: приложение debuggable, ключ лежит в files/token. SSH у него нет.
+
+    Порт 5555 может уже слушаться, но adb к колонке ещё не подключён.
+    Без connect команда shell не видит устройство и проверка падает.
+    """
     if not _port(ip, 5555):
         return ""
+    subprocess.run([ADB, "connect", "%s:5555" % ip], stdout=subprocess.PIPE,
+                   stderr=subprocess.STDOUT, timeout=20)
     path = _adb(ip, "shell", "pm path com.yse.station", timeout=20)
     if b"package:" not in path.stdout:
         return ""
@@ -316,17 +319,33 @@ def _ask_shell(ip):
     (folder / ip).write_text("linux\n", encoding="utf-8")
 
 
+def _mqtt_host():
+    """Брокер дома — адрес Home Assistant, если это IP. Имени хоста в файл не пишем."""
+    host = os.environ.get("YSE_HA_IP", "").strip()
+    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+        return host
+    url = os.environ.get("YSE_HA_URL", "").strip()
+    match = re.search(r"//([^:/]+)", url)
+    if match and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", match.group(1)):
+        return match.group(1)
+    return ""
+
+
 def _write_server(ip):
-    """Адрес голоса в files/server.txt. Приложение читает его вместо константы в исходнике."""
+    """Адрес голоса в files/server.txt. Третья строка — брокер MQTT этого дома."""
     host = os.environ.get("LOCAL_IP", "").strip() or os.environ.get("BIND_IP", "").strip()
     base = _ensure_speaker(ip)
     if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
         return
     if not re.fullmatch(r"\d{2,5}", str(base)):
         return
+    mqtt = _mqtt_host()
+    lines = "%s\\n%s\\n" % (host, base)
+    if mqtt:
+        lines = "%s\\n%s\\n%s\\n" % (host, base, mqtt)
     _adb(ip, "shell",
-         "run-as com.yse.station sh -c 'mkdir -p files && printf \"%s\\n%s\\n\" > files/server.txt'"
-         % (host, base), timeout=20)
+         "run-as com.yse.station sh -c 'mkdir -p files && printf \"%s\" > files/server.txt'"
+         % lines, timeout=20)
 
 
 def _port(ip, port):

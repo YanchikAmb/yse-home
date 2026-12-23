@@ -17,6 +17,7 @@
 
 static const char pid_path[] = "/data/opt/yandex-station/bt.pid";
 static const char bt_path[] = "/data/opt/yandex-station/settings/bt.txt";
+static const char play_path[] = "/data/opt/yandex-station/settings/bt.play";
 static const char ring_path[] = "/data/opt/yandex-station/clean.ring";
 
 static volatile sig_atomic_t run = 1;
@@ -33,9 +34,9 @@ static void on_stop(int signo) {
     run = 0;
 }
 
-static int headset_on(void) {
+static int flag_on(const char *path) {
     char buf[8];
-    int fd = open(bt_path, O_RDONLY);
+    int fd = open(path, O_RDONLY);
     ssize_t n;
     if (fd < 0) {
         return 0;
@@ -43,6 +44,17 @@ static int headset_on(void) {
     n = read(fd, buf, sizeof buf - 1);
     close(fd);
     return n > 0 && buf[0] == '1';
+}
+
+static void write_flag(const char *path, char bit) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return;
+    }
+    if (write(fd, &bit, 1) < 0) {
+        /* флаг режима — по возможности */
+    }
+    close(fd);
 }
 
 static int run_quiet(char *const argv[]) {
@@ -499,22 +511,31 @@ static void daemonize(void) {
 }
 
 int main(int argc, char **argv) {
-    int on;
+    int headset;
+    int speaker;
     if (argc < 2 || strcmp(argv[1], "apply") != 0) {
         fprintf(stderr, "usage: bthead apply\n");
         return 1;
     }
-    on = headset_on();
+    headset = flag_on(bt_path);
+    speaker = !headset && flag_on(play_path);
     stop_pidfile();
     if (restart_audio() != 0) {
         fprintf(stderr, "bluealsa failed\n");
         return 1;
     }
-    if (on) {
-        bt_text("power on\npairable on\ndiscoverable on\nquit\n");
-        fprintf(stderr, "bt on\n");
-        daemonize();
-        run_loop();
+    if (headset || speaker) {
+        if (headset) {
+            write_flag(play_path, '0');
+        }
+        bt_text("power on\ndiscoverable-timeout 0\npairable-timeout 0\npairable on\ndiscoverable on\nquit\n");
+        if (headset) {
+            fprintf(stderr, "bt headset\n");
+            daemonize();
+            run_loop();
+            return 0;
+        }
+        fprintf(stderr, "bt speaker\n");
         return 0;
     }
     bt_text("discoverable off\npairable off\nquit\n");

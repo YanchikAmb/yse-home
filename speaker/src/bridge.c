@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "host_conf.h"
 #include "live_ring.h"
 
 #include <arpa/inet.h>
@@ -168,27 +169,33 @@ static void *bridge_main(void *arg) {
     memset(&dst, 0, sizeof dst);
     dst.sin_family = AF_INET;
     dst.sin_port = htons(18181);
-    snprintf(host, sizeof host, "192.168.209.50");
+    host[0] = 0;
     snprintf(cfgpath, sizeof cfgpath, "%s/wake.host", bridge_root);
-    {
-        char line[80];
-        char *colon;
-        if (read_line(cfgpath, line, sizeof line) == 0 && line[0]) {
-            colon = strchr(line, ':');
-            if (colon) {
-                *colon = 0;
-                dst.sin_port = htons((unsigned short)atoi(colon + 1));
-            }
-            snprintf(host, sizeof host, "%s", line);
-        }
-    }
-    if (inet_pton(AF_INET, host, &dst.sin_addr) != 1) {
-        fprintf(stderr, "wake host bad\n");
-        return NULL;
-    }
-    fprintf(stderr, "wake bridge %s:%u\n", host, (unsigned)ntohs(dst.sin_port));
-    fflush(stderr);
     for (;;) {
+        if (!host[0]) {
+            struct yse_host conf;
+            char line[80];
+            char *colon;
+            yse_host_load(&conf);
+            /* wake.host только если установка ещё не записала host.conf. */
+            if (!conf.ip[0] && read_line(cfgpath, line, sizeof line) == 0 && line[0]) {
+                colon = strchr(line, ':');
+                if (colon) {
+                    *colon = 0;
+                    if (atoi(colon + 1) > 0) {
+                        dst.sin_port = htons((unsigned short)atoi(colon + 1));
+                    }
+                }
+                snprintf(conf.ip, sizeof conf.ip, "%s", line);
+            }
+            if (!conf.ip[0] || inet_pton(AF_INET, conf.ip, &dst.sin_addr) != 1) {
+                usleep(1000000);
+                continue;
+            }
+            snprintf(host, sizeof host, "%s", conf.ip);
+            fprintf(stderr, "wake bridge %s:%u\n", host, (unsigned)ntohs(dst.sin_port));
+            fflush(stderr);
+        }
         uint32_t now = mono_ms();
         uint32_t write_pos;
         uint32_t have;

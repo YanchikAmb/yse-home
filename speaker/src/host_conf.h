@@ -7,10 +7,11 @@
 
 /* settings/host.conf: строки host=IP и base=PORT. От base идут порты сервера:
    base слово, base+1 музыка, base+2 сбор записей для обучения слова, base+3 ответы,
-   base+5 поток фразы после слова. Без файла — адреса спальни. */
+   base+5 поток фразы после слова. Файл пишет установка из настроек дома.
+   Без файла адрес пустой: на чужую сеть пакеты не уходят. */
 #define YSE_HOST_CONF "/data/opt/yandex-station/settings/host.conf"
-#define YSE_DEFAULT_HOST "192.168.209.50"
-#define YSE_DEFAULT_BASE 18765
+#define YSE_DEFAULT_HOST ""
+#define YSE_DEFAULT_BASE 0
 
 struct yse_host {
     char ip[64];

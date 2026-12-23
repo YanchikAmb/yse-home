@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Шлёт сырой PCM на колонку, у которой нет aplay. stdin — s16le, аргументы: url rate channels role."""
+import http.client
+import json
 import socket
 import sys
 from urllib.parse import urlparse
@@ -30,11 +32,21 @@ def main():
         sock.sendall(chunk)
     try:
         sock.shutdown(socket.SHUT_WR)
-        sock.recv(256)
-    except OSError:
-        pass
-    sock.close()
-    return 0
+        if role != "voice":
+            sock.recv(256)
+            return 0
+        # Макс отвечает только после проигрывания последнего кадра AudioTrack.
+        sock.settimeout(10)
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            if response.status != 200:
+                return 1
+            result = json.loads(response.read(1024))
+            return 0 if isinstance(result, dict) and result.get("ok") is True else 1
+    except (OSError, http.client.HTTPException, ValueError):
+        return 1 if role == "voice" else 0
+    finally:
+        sock.close()
 
 
 if __name__ == "__main__":

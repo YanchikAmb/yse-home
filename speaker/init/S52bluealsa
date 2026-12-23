@@ -6,12 +6,17 @@
 SERVICE=bluealsa
 DAEMON="/usr/bin/$SERVICE"
 BT=/data/opt/yandex-station/settings/bt.txt
+PLAY=/data/opt/yandex-station/settings/bt.play
 
 case "$1" in
 start)
   echo "Starting $SERVICE..."
   if [ -f "$BT" ] && [ "$(cat "$BT")" = "1" ]; then
+    # Страница: гарнитура, звук и микрофон.
     set -- -p a2dp-sink -p hfp-hf -p hsp-hs --sbc-quality=high
+  elif [ -f "$PLAY" ] && [ "$(cat "$PLAY")" = "1" ]; then
+    # Голос: только колонка для музыки.
+    set -- -p a2dp-sink --sbc-quality=high
   else
     set -- -p a2dp-sink -p a2dp-source -p hfp-ag --sbc-quality=high
   fi

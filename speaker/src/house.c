@@ -137,7 +137,7 @@ static int mic_part;
 static int mic_acc;
 static float mic_prev;
 static struct CleanRing *mic_ring;
-/* Ровно то, что уходит серверному слову: preemph микрофона или AEC при звуке. Читает jarvisd. */
+/* На слово уходит выход шумодава. Сырой канал — только пока этого выхода ещё нет. */
 static struct CleanRing *wake_ring;
 static struct PlayRing *play;
 static uint32_t play_read;
@@ -339,7 +339,7 @@ static void push_mic_sample(int16_t sample) {
     }
     {
         int16_t clean_s = 0;
-        int use_clean = wake_aec && clean_pop(&clean_s);
+        int use_clean = clean_pop(&clean_s);
         if (mic_ring) {
             uint32_t w = mic_ring->write_pos;
             mic_ring->pcm[w & (CLEAN_CAP - 1u)] = (int16_t)s;
@@ -525,6 +525,11 @@ static void mini2_face(void) {
             idle_bright = file_bright * 170 / 255;
         }
         fclose(file);
+    }
+    if (access("/data/opt/yandex-station/monitor.on", R_OK) == 0) {
+        mini2_listen_mark(idle_bright > 20 ? idle_bright : 80);
+        shown_sec = -1;
+        return;
     }
     now = time(NULL) + (time_t)clock_off * 3600;
     if (!gmtime_r(&now, &parts)) {
@@ -850,10 +855,10 @@ static void feed_vqe(const int16_t *frame) {
             return;
         }
         samples = data;
-        if (wake_aec) {
-            int n = count > 1024 ? 1024 : count;
-            for (k = 0; k < n; k++) {
-                float x = samples[k] * 32768.0f;
+        {
+            int i;
+            for (i = 0; i < count; i++) {
+                float x = samples[i] * 32768.0f;
                 int s;
                 if (x > 32767.0f) {
                     s = 32767;

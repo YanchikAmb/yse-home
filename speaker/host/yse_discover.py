@@ -19,11 +19,31 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-HOST_IP = os.environ.get("YSE_HOST_IP", "192.168.209.50")
-NET = ipaddress.ip_network(os.environ.get("YSE_NET", HOST_IP.rsplit(".", 1)[0] + ".0/24"), strict=False)
+def own_ip():
+    """Адрес этого сервера. Из окружения дома, иначе с маршрута по умолчанию.
+    Чужой подсети в запасе нет."""
+    chosen = os.environ.get("YSE_HOST_IP", "").strip()
+    if chosen:
+        return chosen
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 1))
+        ip = sock.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+    return "" if ip.startswith("127.") else ip
+
+
+HOST_IP = own_ip()
+_net = os.environ.get("YSE_NET", "").strip()
+if not _net:
+    _net = (HOST_IP.rsplit(".", 1)[0] + ".0/24") if HOST_IP else "0.0.0.0/32"
+NET = ipaddress.ip_network(_net, strict=False)
 HA_IP = os.environ.get("YSE_HA_IP", "").strip()
 SKIP = set(filter(None, os.environ.get("YSE_SKIP", "").replace(" ", "").split(",")))
-REF = os.environ.get("YSE_REF_SPEAKER", "192.168.209.105")
+REF = os.environ.get("YSE_REF_SPEAKER", "").strip()
 PORT = int(os.environ.get("YSE_DISCOVER_PORT", "18760"))
 PKG = pathlib.Path(os.environ.get("YSE_PKG", "/storage/yse/pkg"))
 STORE = pathlib.Path("/storage/yse")

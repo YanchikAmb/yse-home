@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-SPEAKER = os.environ.get("YSE_SPEAKER", "192.168.209.114")
+SPEAKER = os.environ.get("YSE_SPEAKER", "")
 UDP = (SPEAKER, 18081)
 PAT = re.compile(r"(spotterConfidence=\s*[\d.]+|SpotterPhrase|wakeword|Activation blocked)", re.I)
 REFRACTORY = float(os.environ.get("YSE_WAKE_REFRACTORY", "2.5"))

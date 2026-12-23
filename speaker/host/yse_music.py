@@ -1,4 +1,5 @@
-# Служба музыки спальни. Токены людей лежат на колонке, сюда попадают только на время запроса и в журнал не пишутся.
+# Общая библиотека профилей Яндекс Музыки. У каждой комнаты свой плеер и выбор.
+import contextlib
 import json
 import logging
 import math
@@ -6,6 +7,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -16,11 +18,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import yse_route
+
 logging.getLogger("yandex_music").setLevel(logging.CRITICAL)
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("YSE_BASE", "18765")) + 1
-SPEAKER_IP = os.environ.get("YSE_SPEAKER", "192.168.209.105")
+SPEAKER_IP = os.environ.get("YSE_SPEAKER", "")
 SPEAKER = ["/storage/yse/bin/yse-ssh", SPEAKER_IP]
 ROOT = "/data/opt/yandex-station"
 ID_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -44,6 +48,8 @@ def speaker_ip():
 pending = {}
 pending_lock = threading.Lock()
 play_lock = threading.Lock()
+request_context = threading.local()
+request_epoch = 0
 duck_token = 0
 player = {
     "proc": None,
@@ -67,12 +73,13 @@ player = {
     "now_mark": "",
     "lyrics": "",
     "lyrics_none": False,
+    "follow": "",
     "started": 0.0,
     "thread": None,
 }
 WAVE = "user:onyourwave"
 mark_lock = threading.Lock()
-last_mark = {"cmd": "", "at": 0.0}
+last_mark = {"key": None, "at": 0.0}
 
 
 def log(text):
@@ -90,129 +97,148 @@ def speaker_text(cmd):
     return proc.stdout.decode("utf-8", "replace")
 
 
-def person_token(person_id):
-    if not ID_RE.match(person_id or ""):
+ACCOUNT_PATH = "/storage/yse/music-account.json"  # Старый общий вход, только для импорта.
+MUSIC_DIR = "/storage/yse/.music"
+
+
+@contextlib.contextmanager
+def registry(write=False):
+    """Одно хранилище для процессов всех комнат. Транзакции не охватывают сеть."""
+    os.makedirs(MUSIC_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(MUSIC_DIR, "profiles.db")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    with contextlib.closing(sqlite3.connect(path, timeout=5)) as db, db:
+        if not db.execute("PRAGMA user_version").fetchone()[0]:
+            db.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS profiles(
+                    id TEXT PRIMARY KEY, uid TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+                    voice TEXT UNIQUE NOT NULL, login TEXT NOT NULL, token TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS aliases(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS rooms(port INTEGER PRIMARY KEY, owner TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS imported(port INTEGER PRIMARY KEY);
+                PRAGMA user_version=1;
+                COMMIT;
+            """)
+        if write:
+            db.execute("BEGIN IMMEDIATE")
+        yield db
+
+
+def save_profile(account, *, login=False):
+    """Повторный вход обновляет тот же Яндекс ID, а не создаёт второго человека."""
+    key, uid = account["id"], str(account.get("uid") or "")
+    name = " ".join(account["name"].split())[:40]
+    token = account["token"].strip()
+    if (not ID_RE.fullmatch(key) or not uid.isdigit() or not name or not token
+            or len(token) > 2000 or "\n" in token or "\r" in token):
+        raise ValueError("invalid music profile")
+    with registry(True) as db:
+        row = db.execute("SELECT id,voice FROM profiles WHERE uid=?", (uid,)).fetchone()
+        owner = row[0] if row else key
+        alias = db.execute("SELECT owner FROM aliases WHERE id=?", (key,)).fetchone()
+        if alias and alias[0] != owner:
+            raise ValueError("conflicting profile id")
+        voice = folded(name)
+        if row and login and row[1] != voice:
+            raise ValueError("different voice for existing profile")
+        if not row:
+            db.execute("INSERT INTO profiles VALUES (?,?,?,?,?,?)",
+                       (key, uid, name, voice, account.get("login", ""), token))
+        elif login:
+            db.execute("UPDATE profiles SET token=?,login=? WHERE id=?", (token, account["login"], owner))
+        db.execute("INSERT OR IGNORE INTO aliases VALUES (?,?)", (key, owner))
+        if login:
+            db.execute("INSERT OR REPLACE INTO rooms VALUES (?,?)", (PORT, owner))
+    return owner
+
+
+def profile_id(key):
+    if not ID_RE.fullmatch(key or ""):
         return ""
-    text = speaker_text("cat %s/people/%s/token" % (ROOT, person_id))
-    if text.strip():
-        return text.strip()
-    if os.environ.get("YSE_PLAY") == "http":
-        account = load_account()
-        if account and account["id"] == person_id:
-            return account["token"]
-    return ""
+    with registry() as db:
+        row = db.execute("SELECT owner FROM aliases WHERE id=?", (key,)).fetchone()
+    return row[0] if row else ""
 
 
-def person_by_name(name):
-    wanted = (name or "").strip().lower().replace("ё", "е")
+def person_token(person_id):
+    with registry() as db:
+        row = db.execute("SELECT token FROM profiles WHERE id=?", (person_id,)).fetchone()
+    return row[0] if row else ""
+
+
+def music_accounts():
+    with registry() as db:
+        return dict(db.execute("SELECT id,voice FROM profiles"))
+
+
+def people_view():
+    with registry() as db:
+        people = [dict(id=key, name=name, login=login)
+                  for key, name, login in db.execute("SELECT id,name,login FROM profiles ORDER BY rowid")]
+    return {"who": active_id(), "people": people}
+
+
+def person_by_name(name, accounts=None):
+    wanted = folded(name)
     if not wanted:
         return ""
-    listing = speaker_text(
-        "cd %s/people 2>/dev/null || exit 0; "
-        "for d in *; do [ -f \"$d/name\" ] || continue; "
-        "printf '%%s\\t' \"$d\"; tr -d '\\n' < \"$d/name\"; printf '\\n'; done" % ROOT
-    )
-    for line in listing.splitlines():
-        parts = line.split("\t", 1)
-        if len(parts) != 2 or not ID_RE.match(parts[0]):
-            continue
-        got = parts[1].strip().lower().replace("ё", "е")
-        if got == wanted or wanted in got or got in wanted:
-            return parts[0]
-    if os.environ.get("YSE_PLAY") == "http":
-        account = load_account()
-        got = (account or {}).get("name") or ""
-        got = got.strip().lower().replace("ё", "е")
-        if account and got and (got == wanted or wanted in got or got in wanted):
-            return account["id"]
-    return ""
+    if accounts is None:
+        accounts = music_accounts()
+    if wanted in accounts:
+        return wanted
+    matches = [key for key, value in accounts.items() if value == wanted]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def voice_target(text, voice):
+    mode, _ = yse_route.music_request(text)
+    personal = mode in ("likes", "playlist") or bool(re.search(r"\b(?:мою волну|моя волна)\b", text))
+    named = re.fullmatch(r"(?:включи|запусти|поставь) музыку ([а-яa-z]+)", text)
+    if not (voice or named or personal):
+        return active_id(), text, "active"
+    accounts = music_accounts()
+    if named:
+        owner = person_by_name(named[1], accounts)
+        if not owner:
+            # «Музыку Маши / Антона»: сравниваем полную форму, а не подстроку.
+            def possessive(name):
+                if name.endswith("а"):
+                    return name[:-1] + ("и" if name[-2:-1] in "гкхжчшщ" else "ы")
+                if name.endswith("я"):
+                    return name[:-1] + "и"
+                if name.endswith(("й", "ь")):
+                    return name[:-1] + "я"
+                return name + "а"
+            names = {name for name in accounts.values() if name and possessive(name) == named[1]}
+            if len(names) == 1:
+                owner = person_by_name(names.pop(), accounts)
+        if owner:
+            return owner, "включи мою музыку", "named"
+    if voice:
+        owner = person_by_name(voice, accounts)
+        if owner:
+            return owner, text, "voice"
+        return "", text, "profile_missing"
+    if personal:
+        if len(accounts) == 1:
+            return next(iter(accounts)), text, "single"
+        return "", text, "voice_required" if accounts else "плейлист не найден"
+    return active_id(), text, "active"
 
 
 def active_id():
-    text = speaker_text("cat %s/settings/music.who 2>/dev/null" % ROOT).strip()
-    if ID_RE.match(text):
-        return text
-    if os.environ.get("YSE_PLAY") == "http":
-        account = load_account()
-        if account:
-            return account["id"]
-    return ""
+    with registry() as db:
+        row = db.execute("SELECT owner FROM rooms WHERE port=?", (PORT,)).fetchone()
+        if not row:
+            row = db.execute("SELECT id FROM profiles ORDER BY rowid LIMIT 1").fetchone()
+    return row[0] if row else ""
 
 
 def set_active(person_id):
-    if not ID_RE.match(person_id):
-        return
-    speaker("mkdir -p %s/settings && printf '%%s' %s > %s/settings/music.who" % (ROOT, person_id, ROOT))
-
-
-ACCOUNT_PATH = "/storage/yse/music-account.json"
-IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
-
-
-def speaker_ips():
-    """Все колонки, для которых на сервере есть служба: вход на одной достаётся каждой."""
-    found = []
-    try:
-        names = os.listdir("/storage/yse")
-    except OSError:
-        names = []
-    for name in names:
-        if not name.endswith(".env"):
-            continue
-        try:
-            with open(os.path.join("/storage/yse", name), encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            continue
-        ip = ""
-        base = ""
-        for line in text.splitlines():
-            if line.startswith("YSE_SPEAKER="):
-                ip = line.split("=", 1)[1].strip()
-            elif line.startswith("YSE_BASE="):
-                base = line.split("=", 1)[1].strip()
-        try:
-            import yse_peer
-            ip = yse_peer.current_for(base, ip)
-        except Exception:
-            pass
-        if IP_RE.match(ip):
-            found.append(ip)
-    self_ip = speaker_ip()
-    if IP_RE.match(self_ip) and self_ip not in found:
-        found.append(self_ip)
-    return list(dict.fromkeys(found))
-
-
-def remote(ip, command, data="", timeout=12):
-    if not IP_RE.match(ip):
-        return False
-    try:
-        proc = subprocess.run(
-            ["/storage/yse/bin/yse-ssh", ip, command],
-            input=data.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return proc.returncode == 0
-
-
-def save_account(account):
-    os.makedirs("/storage/yse", exist_ok=True)
-    raw = json.dumps({
-        "id": account["id"],
-        "name": account.get("name") or "",
-        "login": account.get("login") or "",
-        "token": account["token"],
-    }, ensure_ascii=True)
-    tmp = ACCOUNT_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(raw)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, ACCOUNT_PATH)
-    os.chmod(ACCOUNT_PATH, 0o600)
+    with registry(True) as db:
+        db.execute("INSERT OR REPLACE INTO rooms SELECT ?,id FROM profiles WHERE id=?", (PORT, person_id))
 
 
 def load_account():
@@ -232,75 +258,54 @@ def load_account():
     return account
 
 
-def put_account(ip, account, force_who):
-    """Кладёт человека на колонку. Токен идёт в stdin, не в команду. Возвращает have/wrote/miss."""
-    person_id = account["id"]
-    if not ID_RE.match(person_id):
-        return "miss"
-    have = remote(ip, "test -s %s/people/%s/token" % (ROOT, person_id))
-    if have and not force_who:
-        return "have"
-    payload = "%s\n%s\n%s\n" % (account.get("name") or "", account.get("login") or "", account["token"])
-    cmd = (
-        "IFS= read -r name; IFS= read -r login; IFS= read -r token; "
-        "D=%s/people/%s; mkdir -p \"$D\" %s/settings; "
-        "printf '%%s' \"$name\" > \"$D/name\"; "
-        "printf '%%s' \"$login\" > \"$D/login\"; "
-        "printf '%%s' \"$token\" > \"$D/token\"; "
-        "chmod 600 \"$D/token\"; "
-    ) % (ROOT, person_id, ROOT)
-    if force_who:
-        cmd += "printf '%%s' %s > %s/settings/music.who; " % (person_id, ROOT)
-    else:
-        cmd += "[ -s %s/settings/music.who ] || printf '%%s' %s > %s/settings/music.who; " % (ROOT, person_id, ROOT)
-    cmd += "echo ok"
-    return "wrote" if remote(ip, cmd, payload) else "miss"
+def import_profile(key, name, token):
+    from yandex_music import Client
+    account = Client(token).init().me.account
+    return save_profile(dict(id=key, uid=account.uid, login=account.login or "", name=name, token=token))
 
 
-def share_account(account, force_who):
-    try:
-        save_account(account)
-    except OSError as exc:
-        log("music account save %s" % type(exc).__name__)
-    wrote = have = miss = 0
-    for ip in speaker_ips():
-        result = put_account(ip, account, force_who)
-        if result == "wrote":
-            wrote += 1
-        elif result == "have":
-            have += 1
-        else:
-            miss += 1
-    log("music account wrote %d have %d miss %d" % (wrote, have, miss))
-
-
-def publish_local_if_needed():
-    """Уже существующий вход на этой колонке один раз раздаётся остальным, пока общего файла нет."""
-    if load_account():
-        return
-    person_id = active_id()
-    token = person_token(person_id) if person_id else ""
-    if not token or "\n" in token:
-        return
-    share_account({
-        "id": person_id,
-        "name": speaker_text("tr -d '\\n' < %s/people/%s/name 2>/dev/null" % (ROOT, person_id)).strip()[:40],
-        "login": speaker_text("tr -d '\\n' < %s/people/%s/login 2>/dev/null" % (ROOT, person_id)).strip()[:60],
-        "token": token.strip(),
-    }, False)
+def import_legacy():
+    """Разовый перенос старых входов сервиса. Только Яндекс ID определяет дубликаты."""
+    with registry() as db:
+        if db.execute("SELECT 1 FROM imported WHERE port=?", (PORT,)).fetchone():
+            return
+    shared = load_account()
+    if shared and not profile_id(shared["id"]):
+        import_profile(shared["id"], shared["name"], shared["token"])
+    selected = shared["id"] if shared else ""
+    if os.environ.get("YSE_PLAY") != "http":
+        speaker_ip()
+        listing = speaker(
+            "cd %s/people || exit 1; "
+            "for d in *; do [ -s \"$d/token\" ] || continue; "
+            "printf '%%s\\t' \"$d\"; tr -d '\\n' < \"$d/name\"; printf '\\n'; done" % ROOT)
+        if listing.returncode:
+            raise OSError("legacy speaker unavailable")
+        for line in listing.stdout.decode("utf-8", "replace").splitlines():
+            key, _, name = line.partition("\t")
+            if not ID_RE.fullmatch(key) or not name or profile_id(key):
+                continue
+            try:
+                token = speaker_text("cat %s/people/%s/token" % (ROOT, key)).strip()
+                if token:
+                    import_profile(key, name, token)
+            except Exception as exc:
+                log("legacy music skipped %s" % type(exc).__name__)
+        selected = speaker_text("cat %s/settings/music.who 2>/dev/null" % ROOT).strip() or selected
+    with registry(True) as db:
+        db.execute("INSERT OR IGNORE INTO rooms SELECT ?,owner FROM aliases WHERE id=?", (PORT, selected))
+        db.execute("INSERT OR IGNORE INTO imported VALUES (?)", (PORT,))
+    log("music profiles ready count=%d" % len(music_accounts()))
 
 
 def account_loop():
-    """Колонка, которая была выключена в момент входа, забирает аккаунт, когда снова отвечает."""
-    publish_local_if_needed()
     while True:
+        try:
+            import_legacy()
+            return
+        except Exception as exc:
+            log("music migration %s" % type(exc).__name__)
         time.sleep(180)
-        account = load_account()
-        if not account:
-            continue
-        result = put_account(speaker_ip(), account, False)
-        if result != "have":
-            log("music account self %s" % result)
 
 
 def client_for(person_id):
@@ -428,6 +433,260 @@ def choose_kind(body, rows):
     return ""
 
 
+# Голос разбирается здесь, а не в choose_kind: то сравнение ловило кусок слова
+# внутри чужого имени («нормальную» → «Пара Нормальных»).
+LIGHT = {
+    "включи", "включите", "поставь", "поставьте", "запусти", "запустите",
+    "играй", "играть", "пожалуйста", "давай", "послушаем", "послушать",
+    "музыку", "музыка", "музыке", "джарвис", "колонка", "колонку",
+    "для", "под", "в", "во", "на", "стиле", "жанре", "что-нибудь", "чтонибудь",
+    "самую", "самое", "самый",
+}
+WORD_STATION = {
+    "рок": ("genre:allrock", "Рок"), "рока": ("genre:allrock", "Рок"),
+    "року": ("genre:allrock", "Рок"), "роке": ("genre:allrock", "Рок"),
+    "поп": ("genre:pop", "Поп"), "попа": ("genre:pop", "Поп"), "попу": ("genre:pop", "Поп"),
+    "попса": ("genre:pop", "Поп"), "попсу": ("genre:pop", "Поп"), "попсы": ("genre:pop", "Поп"),
+    "попсе": ("genre:pop", "Поп"), "попсовую": ("genre:pop", "Поп"), "попсовая": ("genre:pop", "Поп"),
+    "попсовый": ("genre:pop", "Поп"), "попсовое": ("genre:pop", "Поп"),
+    "рэп": ("genre:rap", "Рэп и хип-хоп"), "рэпа": ("genre:rap", "Рэп и хип-хоп"),
+    "реп": ("genre:rap", "Рэп и хип-хоп"), "репа": ("genre:rap", "Рэп и хип-хоп"),
+    "хип-хоп": ("genre:rap", "Рэп и хип-хоп"), "хипхоп": ("genre:rap", "Рэп и хип-хоп"),
+    "джаз": ("genre:jazz", "Джаз"), "джаза": ("genre:jazz", "Джаз"),
+    "классику": ("genre:classicalmusic", "Классическая музыка"),
+    "классика": ("genre:classicalmusic", "Классическая музыка"),
+    "классики": ("genre:classicalmusic", "Классическая музыка"),
+    "классическую": ("genre:classicalmusic", "Классическая музыка"),
+    "классическая": ("genre:classicalmusic", "Классическая музыка"),
+    "электронику": ("genre:electronics", "Электроника"),
+    "электроника": ("genre:electronics", "Электроника"),
+    "электронную": ("genre:electronics", "Электроника"),
+    "шансон": ("genre:shanson", "Шансон"), "шансона": ("genre:shanson", "Шансон"),
+    "металл": ("genre:metal", "Метал"), "металла": ("genre:metal", "Метал"),
+    "метал": ("genre:metal", "Метал"),
+    "диско": ("genre:disco", "Диско"),
+    "индастриал": ("genre:industrial", "Индастриал"),
+    "инди": ("genre:indie", "Инди"),
+    "блюз": ("genre:blues", "Блюз"), "блюза": ("genre:blues", "Блюз"),
+    "панк": ("genre:punk", "Панк"), "панка": ("genre:punk", "Панк"),
+    "техно": ("genre:techno", "Техно"),
+    "фонк": ("genre:phonkgenre", "Фонк"),
+    "эмбиент": ("genre:ambientgenre", "Эмбиент"),
+    "колыбельную": ("genre:lullaby", "Колыбельные"),
+    "колыбельная": ("genre:lullaby", "Колыбельные"),
+    "танцевальную": ("genre:dance", "Танцевальная музыка"),
+    "танцевальная": ("genre:dance", "Танцевальная музыка"),
+    "детскую": ("genre:forchildren", "Детская музыка"),
+    "детская": ("genre:forchildren", "Детская музыка"),
+    "детское": ("genre:forchildren", "Детская музыка"),
+    "радостное": ("mood:happy", "Радостное"), "радостную": ("mood:happy", "Радостное"),
+    "веселое": ("mood:happy", "Радостное"), "веселую": ("mood:happy", "Радостное"),
+    "грустное": ("mood:sad", "Грустное"), "грустную": ("mood:sad", "Грустное"),
+    "осеннее": ("mood:autumn", "Осеннее"), "осеннюю": ("mood:autumn", "Осеннее"),
+    "спокойное": ("mood:calm", "Спокойное"), "спокойную": ("mood:calm", "Спокойное"),
+    "энергичное": ("mood:energetic", "Энергичное"), "энергичную": ("mood:energetic", "Энергичное"),
+    "тренировку": ("activity:workout", "Тренировка"),
+    "тренировке": ("activity:workout", "Тренировка"),
+    "тренировка": ("activity:workout", "Тренировка"),
+    "вечеринку": ("activity:party", "Вечеринка"),
+    "вечеринки": ("activity:party", "Вечеринка"),
+    "вечеринка": ("activity:party", "Вечеринка"),
+}
+EPOCHS = (
+    ("50", "пятидесят", "epoch:fifties", "1950-е"),
+    ("60", "шестидесят", "epoch:sixties", "1960-е"),
+    ("70", "семидесят", "epoch:seventies", "1970-е"),
+    ("80", "восьмидесят", "epoch:eighties", "1980-е"),
+    ("90", "девяност", "epoch:nineties", "1990-е"),
+    ("2000", "двухтысяч", "epoch:zeroes", "2000-е"),
+)
+VAGUE = ("нормальн", "хорош", "обычн")
+
+
+def phrase_text(body):
+    text = folded(body)
+    text = re.sub(r"[^0-9a-zа-я\s-]", " ", text)
+    return " ".join(text.split())
+
+
+def content_words(text):
+    return [word for word in text.split() if word not in LIGHT]
+
+
+def clean_title(title):
+    text = folded(title)
+    text = re.sub(r"[^0-9a-zа-я\s-]", " ", text)
+    return " ".join(text.split())
+
+
+STEM_STATION = (
+    ("весел", ("mood:happy", "Радостное")),
+    ("радост", ("mood:happy", "Радостное")),
+    ("грустн", ("mood:sad", "Грустное")),
+    ("спокойн", ("mood:calm", "Спокойное")),
+    ("энергич", ("mood:energetic", "Энергичное")),
+    ("осенн", ("mood:autumn", "Осеннее")),
+    ("трениров", ("activity:workout", "Тренировка")),
+    ("вечерин", ("activity:party", "Вечеринка")),
+)
+
+
+# Настроение, которое Яндекс ставит энергии волны, а не отдельной станцией.
+MOOD_ENERGY = {
+    "mood:happy": "fun",
+    "mood:energetic": "active",
+    "mood:calm": "calm",
+    "mood:sad": "sad",
+}
+ROTOR_BASES = ("genre", "activity", "epoch")
+
+
+def rotor_base(station):
+    return (station or "").split("@", 1)[0]
+
+
+def tune_rotor(client, station):
+    """Жанр и настроение вместе идут одной волной: станция жанра и энергия настроения.
+    Без настроения энергия сбрасывается, иначе прошлый «весёлый рок» так и останется весёлым."""
+    base = rotor_base(station)
+    kind = base.split(":", 1)[0] if ":" in base else ""
+    if kind not in ROTOR_BASES:
+        return base
+    energy = station.split("@", 1)[1] if "@" in (station or "") else "all"
+    try:
+        client.rotor_station_settings2(base, energy or "all", "default", language="any")
+    except Exception as exc:
+        log("mood %s" % type(exc).__name__)
+    return base
+
+
+def station_word(word):
+    if word in WORD_STATION:
+        return WORD_STATION[word]
+    head = word.split("-", 1)[0]
+    if head in WORD_STATION:
+        return WORD_STATION[head]
+    for stem, pair in STEM_STATION:
+        if word.startswith(stem):
+            return pair
+    return None
+
+
+def prefer_station(pairs):
+    rank = {"genre": 0, "activity": 1, "mood": 2, "epoch": 3, "personal": 4, "user": 5}
+    return sorted(pairs, key=lambda item: rank.get(item[0].split(":", 1)[0], 9))[0]
+
+
+def localize_station(words, station, title):
+    russian = any(word.startswith("русск") for word in words)
+    foreign = any(word.startswith("иностран") for word in words)
+    if russian and station == "genre:allrock":
+        return "genre:rusrock", "Русский рок"
+    if russian and station == "genre:pop":
+        return "genre:ruspop", "Русская поп-музыка"
+    if russian and station == "genre:rap":
+        return "genre:rusrap", "Русский рэп"
+    if foreign and station == "genre:allrock":
+        return "genre:rock", "Иностранный рок"
+    return station, title
+
+
+def station_choice(words):
+    """Жанр, настроение, занятие или эпоха, если в фразе нет имени."""
+    markers = [word for word in words if word.startswith("русск") or word.startswith("иностран")]
+    rest = [word for word in words if word not in markers]
+    if any(word.startswith("вечн") for word in rest) and any(word.startswith("хит") for word in rest):
+        return "epoch:the-greatest-hits", "Вечные хиты"
+    if rest and all(word.startswith("популяр") for word in rest):
+        return "chart", "Чарт"
+    if rest and all(any(word.startswith(stem) for stem in VAGUE) for word in rest):
+        return "wave", "Моя волна"
+    if len(rest) == 1 and (rest[0].startswith("новеньк") or rest[0].startswith("незнаком")):
+        return "personal:never-heard", "Незнакомое"
+    plain = " ".join(rest)
+    for num, stem, station, title in EPOCHS:
+        forms = (num, num + "-х", num + "х", num + "-е", num + "е")
+        if plain in forms or any(word.startswith(stem) for word in rest):
+            if not any(word not in forms and not word.startswith(stem) for word in rest):
+                return station, title
+    mapped = []
+    for word in rest:
+        found = station_word(word)
+        if not found:
+            return "", ""
+        mapped.append(found)
+    if not mapped:
+        return "", ""
+    bases = [item for item in mapped if item[0].split(":", 1)[0] in ROTOR_BASES]
+    moods = [item for item in mapped if item[0] in MOOD_ENERGY]
+    if len(bases) == 1 and len(moods) == 1 and len(mapped) == 2:
+        station, title = bases[0]
+        station, title = localize_station(markers + rest, station, title)
+        return "%s@%s" % (station, MOOD_ENERGY[moods[0][0]]), "%s, %s" % (title, moods[0][1].lower())
+    station, title = prefer_station(mapped)
+    return localize_station(markers + rest, station, title)
+
+
+def playlist_choice(text, words, rows):
+    """Свой плейлист только при полном совпадении названия, не по куску слова."""
+    said = "плейлист" in text.split()
+    wanted = " ".join(word for word in words if word != "плейлист")
+    for row in rows or []:
+        title = clean_title(row.get("title") or "")
+        if not title:
+            continue
+        rest = " ".join(word for word in title.split() if word != "плейлист")
+        generated = bool(row.get("day")) or title in ("дежавю", "премьера", "тайник")
+        exact = wanted == title or (said and wanted == rest)
+        if wanted and exact and (said or generated or len(wanted.split()) > 1):
+            return row["kind"]
+        if row.get("day") and wanted in ("дня", "день", "плейлист дня"):
+            return row["kind"]
+    return ""
+
+
+def classify_phrase(body, rows):
+    """(режим, значение, подпись). Сеть не вызывает."""
+    text = phrase_text(body)
+    words = content_words(text)
+    mode, value = yse_route.music_request(text)
+    if mode == "likes" or text == "мне нравится":
+        return "likes", "", "Мне нравится"
+    if mode == "wave":
+        return "wave", WAVE, "Моя волна"
+    if mode == "chart":
+        return "chart", "", "Чарт"
+    if mode == "playlist":
+        matches = [r for r in rows or [] if clean_title(r["title"]) == value
+                   or (value == "плейлист дня" and r.get("day"))]
+        if len(matches) == 1:
+            return "playlist", matches[0]["kind"], ""
+        if not matches and value and "мой плейлист" not in text and value not in yse_route._GENERATED:
+            return "public_playlist", value, ""
+        return "missing", "", ""
+    if mode in ("track", "album", "artist"):
+        return mode, value, ""
+    if mode == "station":
+        words = content_words(value)
+    if yse_route.ambient(body):
+        return "search", artist_query(body), ""
+    if re.search(r"\bволн", text) and not re.search(r"нов\w*\s+волн", text):
+        return "wave", WAVE, "Моя волна"
+    kind = playlist_choice(text, words, rows)
+    if kind:
+        return "playlist", kind, ""
+    if not words:
+        return "wave", WAVE, "Моя волна"
+    station, title = station_choice(words)
+    if station == "chart":
+        return "chart", "", "Чарт"
+    if station == "wave":
+        return "wave", WAVE, "Моя волна"
+    if station:
+        return "rotor", station, title
+    return "search", " ".join(words), ""
+
+
 def artist_query(body):
     text = folded(body)
     text = re.sub(r"[^0-9a-zа-я\s-]", " ", text)
@@ -465,6 +724,38 @@ def skeletons(value):
     return found
 
 
+LOAN_BITS = (
+    ("ейбой", "ayboy"),
+    ("ей", "ay"),
+    ("ой", "oy"),
+    ("ай", "ay"),
+)
+
+
+def latin_query(value):
+    text = folded(value)
+    for src, dst in LOAN_BITS:
+        text = text.replace(src, dst)
+    chars = []
+    for ch in text:
+        if ch == "х":
+            chars.append("h")
+        elif ch in RU_LATIN:
+            chars.append(RU_LATIN[ch])
+        else:
+            chars.append(ch)
+    return "".join(chars)
+
+
+def search_names(query):
+    names = []
+    for item in (query, latin_query(query)):
+        item = " ".join((item or "").split())
+        if item and item not in names:
+            names.append(item)
+    return names
+
+
 def name_close(query, name):
     def norm(value):
         return folded(value).replace(" ", "").replace("э", "е").replace("ё", "е")
@@ -472,6 +763,12 @@ def name_close(query, name):
     left = norm(query)
     right = norm(name)
     if len(left) >= 3 and len(right) >= 3 and (left in right or right in left):
+        return True
+    left_lat = latin_query(query).replace(" ", "")
+    right_lat = latin_query(name).replace(" ", "")
+    if len(left_lat) >= 4 and len(right_lat) >= 4 and (
+        left_lat == right_lat or left_lat in right_lat or right_lat in left_lat
+    ):
         return True
     stem = left
     for tail in ("ой", "ей", "ом", "ем", "ая", "ую", "а", "я", "у", "ю", "е", "ы"):
@@ -486,12 +783,14 @@ def name_close(query, name):
 
 
 def find_artist(client, query):
-    found = client.search(query, type_="artist")
-    bucket = getattr(found, "artists", None) if found is not None else None
-    artists = list(getattr(bucket, "results", None) or [])
-    for artist in artists[:5]:
-        if name_close(query, getattr(artist, "name", "") or ""):
-            return artist
+    for q in search_names(query):
+        found = client.search(q, type_="artist")
+        bucket = getattr(found, "artists", None) if found is not None else None
+        artists = list(getattr(bucket, "results", None) or [])
+        for artist in artists[:8]:
+            name = getattr(artist, "name", "") or ""
+            if name_close(query, name) or name_close(q, name):
+                return artist
     return None
 
 
@@ -710,16 +1009,21 @@ def collect_tracks(person_id, kind):
     return tracks, title
 
 
-def open_wave(client):
-    result = client.rotor_station_tracks(WAVE)
+def open_rotor(client, station, title):
+    base = tune_rotor(client, station)
+    result = client.rotor_station_tracks(base)
     sequence = getattr(result, "sequence", None) or []
     tracks = usable_tracks(getattr(item, "track", None) for item in sequence)
     batch = getattr(result, "batch_id", "") or ""
     try:
-        client.rotor_station_feedback_radio_started(WAVE, from_="yse", batch_id=batch or None)
+        client.rotor_station_feedback_radio_started(base, from_="yse", batch_id=batch or None)
     except Exception as exc:
         log("wave radio %s" % type(exc).__name__)
-    return tracks, "Моя волна", batch
+    return tracks, title, batch
+
+
+def open_wave(client):
+    return open_rotor(client, WAVE, "Моя волна")
 
 
 def open_likes(client):
@@ -729,8 +1033,11 @@ def open_likes(client):
         item = short_id(short)
         if item:
             ids.append(item)
-    first = usable_tracks(client.tracks(ids[:20]) if ids else [])
-    return first, "Мне нравится", ids[20:]
+    for start in range(0, len(ids), 20):
+        first = usable_tracks(client.tracks(ids[start:start + 20]))
+        if first:
+            return first, "Мне нравится", ids[start + 20:]
+    return [], "Мне нравится", []
 
 
 def plain_lyrics(raw):
@@ -771,17 +1078,19 @@ def wave_event(person_id, kind, track_id, batch_id, seconds):
         client = client_for(person_id)
         if client is None:
             return
+        with play_lock:
+            station = rotor_base(player.get("station") or WAVE)
         if kind == "start":
-            client.rotor_station_feedback_track_started(WAVE, track_id, batch_id=batch_id or None)
+            client.rotor_station_feedback_track_started(station, track_id, batch_id=batch_id or None)
         elif kind == "finish":
             client.rotor_station_feedback_track_finished(
-                WAVE, track_id, seconds, batch_id=batch_id or None
+                station, track_id, seconds, batch_id=batch_id or None
             )
         elif kind == "skip":
-            client.rotor_station_feedback_skip(WAVE, track_id, seconds, batch_id=batch_id or None)
+            client.rotor_station_feedback_skip(station, track_id, seconds, batch_id=batch_id or None)
         elif kind in ("like", "dislike"):
             client.rotor_station_feedback(
-                WAVE, kind, track_id=track_id, batch_id=batch_id or None, total_played_seconds=seconds
+                station, kind, track_id=track_id, batch_id=batch_id or None, total_played_seconds=seconds
             )
     except Exception as exc:
         log("wave %s %s" % (kind, type(exc).__name__))
@@ -789,6 +1098,7 @@ def wave_event(person_id, kind, track_id, batch_id, seconds):
 
 def extend_queue(client):
     with play_lock:
+        generation = player["gen"]
         kind = player["kind"]
         person = player["person"]
         if kind == "wave":
@@ -796,6 +1106,7 @@ def extend_queue(client):
                 return
             last = player["tracks"][-1] if player["tracks"] else None
             queue = str(getattr(last, "id", "") or "") if last is not None else ""
+            station = rotor_base(player.get("station") or WAVE)
             pending = None
         elif kind == "likes":
             if player["index"] < len(player["tracks"]) - 5 or not player["pending"]:
@@ -811,7 +1122,7 @@ def extend_queue(client):
         return
     try:
         if kind == "wave":
-            result = client.rotor_station_tracks(WAVE, queue=queue or None)
+            result = client.rotor_station_tracks(station, queue=queue or None)
             found = usable_tracks(getattr(item, "track", None) for item in (getattr(result, "sequence", None) or []))
             batch = getattr(result, "batch_id", "") or ""
         else:
@@ -821,9 +1132,12 @@ def extend_queue(client):
         log("queue %s" % type(exc).__name__)
         if pending:
             with play_lock:
-                player["pending"] = list(pending) + player["pending"]
+                if player["gen"] == generation:
+                    player["pending"] = list(pending) + player["pending"]
         return
     with play_lock:
+        if player["gen"] != generation:
+            return
         have = set()
         for track in player["tracks"]:
             have.add(str(getattr(track, "id", "") or ""))
@@ -859,7 +1173,7 @@ def kill_player():
     except OSError:
         pass
     try:
-        proc.wait(timeout=2)
+        proc.wait(timeout=0.3)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -984,9 +1298,31 @@ class Stream:
                         pass
         finally:
             try:
+                if not self.cut:
+                    quiet = b"\0" * (48000 * 4)
+                    for _ in range(3):
+                        self.play.stdin.write(quiet)
+                        self.play.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            try:
                 self.play.stdin.close()
             except OSError:
                 pass
+            # Колонка доигрывает то, что уже принято. Пока она не ответила,
+            # следующий трек нельзя начинать: он сбрасывает ещё звучащий буфер.
+            try:
+                self.play.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                log("play drain timeout")
+                try:
+                    os.killpg(self.play.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    self.play.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
             try:
                 self.eq.sendto(bytes(BANDS), (speaker_ip(), 18767))
             except OSError:
@@ -1028,10 +1364,10 @@ class Stream:
         self.cut = True
         self._signal(signal.SIGCONT)
         self._signal(signal.SIGTERM)
-        self.thread.join(2)
+        self.thread.join(0.2)
         if self.thread.is_alive():
             self._signal(signal.SIGKILL)
-            self.thread.join(2)
+            self.thread.join(0.3)
 
 
 def start_stream(url, offset=0.0):
@@ -1107,6 +1443,24 @@ def play_loop(gen):
                 return
             idx = player["index"]
             tracks = player["tracks"]
+            seed = ""
+            if idx >= len(tracks):
+                if player.get("follow") == "similar" and tracks:
+                    seed = str(getattr(tracks[-1], "id", "") or "")
+                    player["follow"] = ""
+                if not seed:
+                    player["stopped"] = True
+                    player["paused"] = False
+                    return
+        if seed:
+            if not continue_similar(gen, person, seed):
+                return
+            continue
+        with play_lock:
+            if player["gen"] != gen:
+                return
+            idx = player["index"]
+            tracks = player["tracks"]
             if idx >= len(tracks):
                 player["stopped"] = True
                 player["paused"] = False
@@ -1140,6 +1494,9 @@ def play_loop(gen):
             target=fill_lyrics, args=(gen, idx, person, plain), daemon=True
         ).start()
         src = fetch_track(url)
+        with play_lock:
+            if player["gen"] != gen:
+                return
         proc = start_stream(src)
         if kind == "wave" and plain:
             threading.Thread(
@@ -1173,6 +1530,9 @@ def play_loop(gen):
                 if not url:
                     break
                 src = fetch_track(url)
+            with play_lock:
+                if player["gen"] != gen or player["proc"] is not proc:
+                    return
             again = start_stream(src, proc.played)
             with play_lock:
                 if player["gen"] != gen or player["proc"] is not proc:
@@ -1200,7 +1560,32 @@ def play_loop(gen):
             wave_event(person, "finish", plain, batch, max(0.0, time.time() - started))
 
 
+def playing_same(person_id, kind, station=""):
+    """Этот плейлист уже звучит. Повторное «включи» не начинает песню сначала."""
+    with play_lock:
+        proc = player["proc"]
+        alive = proc is not None and proc.poll() is None
+        same = (not station) or player.get("station") == station
+        if (
+            player["person"] == person_id
+            and player["kind"] == str(kind)
+            and same
+            and alive
+            and not player["stopped"]
+        ):
+            return ("paused" if player["paused"] else "playing"), player["title"] or ""
+    return "", ""
+
+
 def begin(person_id, kind):
+    state, title = playing_same(person_id, kind, WAVE if str(kind) == "wave" else "")
+    if state == "playing":
+        log("playlist keep %s" % (title or kind))
+        return True, title
+    if state == "paused":
+        ctrl("resume")
+        log("playlist resume %s" % (title or kind))
+        return True, title
     client = client_for(person_id)
     if client is None:
         return False, ""
@@ -1220,13 +1605,20 @@ def begin(person_id, kind):
         return False, ""
     if not tracks:
         return False, title
-    return begin_tracks(person_id, tracks, title, str(kind), pending, batch, station)
+    follow = "" if str(kind) == "wave" else "similar"
+    return begin_tracks(person_id, tracks, title, str(kind), pending, batch, station, follow)
 
 
-def begin_tracks(person_id, tracks, title, kind, pending=None, batch="", station=""):
+def begin_tracks(person_id, tracks, title, kind, pending=None, batch="", station="", follow=""):
     if not tracks:
         return False, title
     with play_lock:
+        if getattr(request_context, "epoch", request_epoch) != request_epoch:
+            log("player port=%s cancelled=stale" % PORT)
+            return False, ""
+        if getattr(request_context, "ambient", False):
+            follow = ""
+        log("player port=%s begin=%s follow=%s" % (PORT, kind, follow or "none"))
         player["gen"] += 1
         gen = player["gen"]
         kill_player()
@@ -1238,6 +1630,7 @@ def begin_tracks(person_id, tracks, title, kind, pending=None, batch="", station
         player["kind"] = str(kind)
         player["station"] = station
         player["batch_id"] = batch
+        player["follow"] = follow
         player["paused"] = False
         player["stopped"] = False
         player["manual"] = False
@@ -1253,14 +1646,340 @@ def begin_tracks(person_id, tracks, title, kind, pending=None, batch="", station
     return True, title
 
 
-def launch_loop():
-    player["gen"] += 1
-    gen = player["gen"]
-    player["stopped"] = False
-    player["paused"] = False
-    thread = threading.Thread(target=play_loop, args=(gen,), daemon=True)
-    player["thread"] = thread
-    thread.start()
+def continue_similar(gen, person, seed):
+    """После трека, альбома, чарта или плейлиста — волна от последнего трека."""
+    client = client_for(person)
+    station = "track:%s" % seed
+    got, batch = [], ""
+    if client is not None and seed:
+        try:
+            got, _title, batch = open_rotor(client, station, "")
+        except Exception as exc:
+            log("similar %s" % type(exc).__name__)
+            got = []
+        if not got:
+            try:
+                got, _title, batch = open_rotor(client, WAVE, "Моя волна")
+                station = WAVE
+            except Exception as exc:
+                log("similar %s" % type(exc).__name__)
+                got = []
+    with play_lock:
+        if player["gen"] != gen:
+            return False
+        if not got:
+            player["stopped"] = True
+            player["paused"] = False
+            return False
+        player["tracks"] = got
+        player["index"] = 0
+        player["kind"] = "wave"
+        player["station"] = station
+        player["batch_id"] = batch
+        player["follow"] = ""
+        if station == WAVE:
+            player["title"] = "Моя волна"
+    return True
+
+
+def begin_rotor(person_id, station, title):
+    state, have = playing_same(person_id, "wave", station)
+    if state == "playing":
+        log("playlist keep %s" % (have or title))
+        return True, have or title
+    if state == "paused":
+        ctrl("resume")
+        log("playlist resume %s" % (have or title))
+        return True, have or title
+    client = client_for(person_id)
+    if client is None:
+        return False, ""
+    try:
+        tracks, title, batch = open_rotor(client, station, title)
+    except Exception as exc:
+        log("begin %s" % type(exc).__name__)
+        return False, ""
+    if not tracks:
+        return False, title
+    return begin_tracks(person_id, tracks, title, "wave", batch=batch, station=station, follow="")
+
+
+def kept(person_id, kind, station=""):
+    state, title = playing_same(person_id, kind, station)
+    if state == "playing":
+        log("playlist keep %s" % (title or kind))
+        return True, title
+    if state == "paused":
+        ctrl("resume")
+        log("playlist resume %s" % (title or kind))
+        return True, title
+    return False, ""
+
+
+def tracks_of(playlist):
+    if hasattr(playlist, "fetch_tracks"):
+        try:
+            playlist.fetch_tracks()
+        except Exception as exc:
+            log("playlist %s" % type(exc).__name__)
+    found = []
+    for short in getattr(playlist, "tracks", None) or []:
+        track = getattr(short, "track", None) or short
+        if track is not None and getattr(track, "id", None):
+            found.append(track)
+    return found
+
+
+def open_chart(person_id):
+    same, title = kept(person_id, "chart")
+    if same:
+        return True, title, ""
+    client = client_for(person_id)
+    if client is None:
+        return False, "", "плейлист не найден"
+    info = client.chart()
+    chart = getattr(info, "chart", None) if info is not None else None
+    items = getattr(chart, "tracks", None) if chart is not None else None
+    tracks = usable_tracks(getattr(item, "track", None) for item in (items or []))
+    if not tracks:
+        return False, "", "не нашёл"
+    ok, shown = begin_tracks(person_id, tracks, "Чарт", "chart", follow="similar")
+    return ok, shown or "Чарт", "" if ok else "в списке пусто"
+
+
+def open_album(person_id, client, album):
+    full = client.albums_with_tracks(album.id)
+    tracks = []
+    for volume in getattr(full, "volumes", None) or []:
+        tracks.extend(usable_tracks(volume))
+    if not tracks:
+        return False, "", "не нашёл"
+    title = str(getattr(full, "title", "") or getattr(album, "title", "") or "")
+    ok, shown = begin_tracks(person_id, tracks, title, "album", follow="similar")
+    return ok, shown, "" if ok else "не нашёл"
+
+
+def artist_popular(client, artist):
+    tracks = []
+    try:
+        info = client.artists_brief_info(artist.id)
+        tracks = usable_tracks(getattr(info, "popular_tracks", None) if info is not None else None)
+    except Exception as exc:
+        log("artist %s" % type(exc).__name__)
+    if not tracks:
+        page = client.artists_tracks(artist.id, page=0, page_size=25)
+        tracks = usable_tracks(getattr(page, "tracks", None) if page is not None else None)
+    return tracks, str(getattr(artist, "name", "") or "")
+
+
+def play_artist(person_id, client, artist, query):
+    tracks, title = artist_popular(client, artist)
+    name = title or str(getattr(artist, "name", "") or query)
+    log("artist tracks %s" % name[:40])
+    if not tracks:
+        return False, "", "не нашёл"
+    ok, shown = begin_tracks(person_id, tracks, name, "artist")
+    return ok, shown, "" if ok else "не нашёл"
+
+
+def match_artist(client, query):
+    for q in search_names(query):
+        found = client.search(q, type_="artist")
+        bucket = getattr(found, "artists", None) if found is not None else None
+        artists = list(getattr(bucket, "results", None) or [])
+        for artist in artists[:8]:
+            name = getattr(artist, "name", "") or ""
+            if name_close(query, name) or name_close(q, name):
+                return artist
+        if artists and name_close(query, getattr(artists[0], "name", "") or ""):
+            return artists[0]
+    return None
+
+
+SONG_SKIP = {
+    "песню", "песня", "песни", "песен", "трек", "трека", "треки",
+    "группа", "группы", "группу", "исполнителя", "исполнитель", "артиста", "артист",
+}
+
+
+def query_words(query):
+    """Слова запроса без «включи» и без «песню/группа». Короткие числа вроде «25» остаются."""
+    skip = set(FILLER) | SONG_SKIP
+    words = []
+    for word in folded(query).split():
+        if word in skip:
+            continue
+        if len(word) >= 3 or word.isdigit():
+            words.append(word)
+    return words
+
+
+def title_words(query, artist_name):
+    """Слова запроса, которые не входят в имя исполнителя."""
+    parts = [word for word in folded(artist_name).split() if len(word) >= 2]
+    return [word for word in query_words(query) if not any(name_close(word, part) for part in parts)]
+
+
+def play_named_track(person_id, track, query):
+    title, artist, _plain, _mark = track_names(track)
+    label = "%s — %s" % (artist, title) if artist and title else (title or query)
+    follow = "" if yse_route.ambient(query) else "similar"
+    ok, shown = begin_tracks(person_id, [track], label, "track", follow=follow)
+    return ok, shown, "" if ok else "не нашёл"
+
+
+def track_covers(track, words):
+    title, who, _plain, _mark = track_names(track)
+    blob = folded("%s %s" % (who, title))
+    return blob, all(word in blob for word in words)
+
+
+def open_search(person_id, query):
+    client = client_for(person_id)
+    if client is None:
+        return False, "", "плейлист не найден"
+    if yse_route.ambient(query):
+        result = client.search(query, type_="track")
+        names = query_words(query)
+        for track in (getattr(getattr(result, "tracks", None), "results", None) or [])[:10]:
+            if names and getattr(track, "id", None) and track_covers(track, names)[1]:
+                return play_named_track(person_id, track, query)
+        return False, "", "не нашёл"
+    artist = match_artist(client, query)
+    extra = title_words(query, getattr(artist, "name", "") or "") if artist is not None else []
+    if artist is not None and not extra:
+        return play_artist(person_id, client, artist, query)
+    if extra:
+        found = client.search("%s %s" % (getattr(artist, "name", "") or "", " ".join(extra)))
+        bucket = getattr(found, "tracks", None) if found is not None else None
+        for track in list(getattr(bucket, "results", None) or [])[:8]:
+            if not getattr(track, "id", None):
+                continue
+            blob, ok = track_covers(track, extra)
+            if ok:
+                log("track %s" % blob[:40])
+                return play_named_track(person_id, track, query)
+        return False, "", "не нашёл"
+    found = client.search(query)
+    best = getattr(found, "best", None) if found is not None else None
+    kind = str(getattr(best, "type", "") or "")
+    result = getattr(best, "result", None) if best is not None else None
+    words = query_words(query)
+    log("search %s best %s" % (query[:40], kind or "none"))
+    if kind == "artist" and result is not None and getattr(result, "id", None):
+        if title_words(query, getattr(result, "name", "") or ""):
+            return False, "", "не нашёл"
+        return play_artist(person_id, client, result, query)
+    if kind == "track" and result is not None and getattr(result, "id", None):
+        _blob, ok = track_covers(result, words)
+        if words and not ok:
+            return False, "", "не нашёл"
+        return play_named_track(person_id, result, query)
+    if kind == "album" and result is not None and getattr(result, "id", None):
+        album_title = folded(str(getattr(result, "title", "") or ""))
+        if words and not all(word in album_title for word in words):
+            return False, "", "не нашёл"
+        return open_album(person_id, client, result)
+    if kind == "playlist" and result is not None:
+        title = str(getattr(result, "title", "") or query)
+        if words and not all(word in folded(title) for word in words):
+            return False, "", "не нашёл"
+        tracks = tracks_of(result)
+        if tracks:
+            ok, shown = begin_tracks(person_id, tracks, title, "plist", follow="similar")
+            return ok, shown, "" if ok else "не нашёл"
+    if kind:
+        return False, "", "не нашёл"
+    bucket = getattr(found, "tracks", None) if found is not None else None
+    tracks = list(getattr(bucket, "results", None) or [])
+    if tracks and getattr(tracks[0], "id", None):
+        blob, ok = track_covers(tracks[0], words)
+        if words and ok:
+            log("track %s" % blob[:40])
+            return play_named_track(person_id, tracks[0], query)
+    return False, "", "не нашёл"
+
+
+def exact_artist(person_id, body):
+    """Без явного музыкального объекта не искать похожие треки или плейлисты."""
+    name = artist_query(body)
+    if (not name or len(name) < 3 or yse_route.intent(body) != "command" or
+            yse_route.leading_verb(body) not in {"включи", "включите", "запусти", "запустите"}):
+        return False, "", "уточните"
+    client = client_for(person_id)
+    if client is None:
+        return False, "", "плейлист не найден"
+    result = client.search(name, type_="artist")
+    artists = getattr(getattr(result, "artists", None), "results", None) or []
+    hits = [a for a in artists if clean_title(getattr(a, "name", "")) == clean_title(name)]
+    if len(hits) != 1:
+        return False, "", "уточните"
+    return play_artist(person_id, client, hits[0], name)
+
+
+def typed_search(person_id, mode, query):
+    """Явное «песню/альбом/группу» не заменяем лучшим совпадением другого типа."""
+    client = client_for(person_id)
+    if client is None:
+        return False, "", "плейлист не найден"
+    if mode == "artist":
+        artist = match_artist(client, query)
+        return play_artist(person_id, client, artist, query) if artist else (False, "", "не нашёл")
+    if mode == "public_playlist":
+        result = client.search(query, type_="playlist")
+        for item in (getattr(getattr(result, "playlists", None), "results", None) or [])[:10]:
+            if clean_title(item.title) == query:
+                tracks = tracks_of(item)
+                if tracks:
+                    ok, shown = begin_tracks(person_id, tracks, item.title, "plist", follow="similar")
+                    return ok, shown, "" if ok else "не нашёл"
+        return False, "", "playlist_missing"
+    result = client.search(query, type_=mode)
+    items = getattr(getattr(result, mode + "s", None), "results", None) or []
+    words = clean_title(query).split()
+    for item in items[:10]:
+        if not getattr(item, "id", None):
+            continue
+        title, artist, _, _ = track_names(item)
+        tokens = clean_title(title + " " + artist).split()
+        if words and all(w in tokens for w in words):
+            if mode == "album":
+                return open_album(person_id, client, item)
+            return play_named_track(person_id, item, query)
+    return False, "", "не нашёл"
+
+
+def open_phrase(person_id, body):
+    if yse_route.intent(body) in ("deny", "question") or yse_route.OFF.match(yse_route.command_verb(body)):
+        return False, "", "уточните"
+    # Для прямых объектов лента и перечень плейлистов не нужны.
+    direct = yse_route.music_request(body)[0] in ("likes", "wave", "chart", "station", "track", "album", "artist")
+    rows = [] if direct or phrase_text(body) == "мне нравится" else playlist_rows(person_id)
+    if rows is None:
+        return False, "", "плейлист не найден"
+    mode, value, title = classify_phrase(body, rows)
+    log("pick %s" % mode)
+    if mode == "missing":
+        return False, "", "playlist_missing"
+    if mode in ("track", "album", "artist", "public_playlist"):
+        return typed_search(person_id, mode, value)
+    if mode == "wave":
+        ok, shown = begin_rotor(person_id, value or WAVE, title or "Моя волна")
+        return ok, shown, "" if ok else "не нашёл"
+    if mode == "rotor":
+        ok, shown = begin_rotor(person_id, value, title or value)
+        return ok, shown, "" if ok else "не нашёл"
+    if mode == "likes":
+        ok, shown = begin(person_id, "likes")
+        return ok, shown, "" if ok else ("в списке пусто" if shown else "service")
+    if mode == "playlist":
+        ok, shown = begin(person_id, value)
+        return ok, shown, "" if ok else "в списке пусто"
+    if mode == "chart":
+        return open_chart(person_id)
+    if mode == "search":
+        return open_search(person_id, value)
+    return False, "", "не нашёл"
 
 
 def end_duck_locked(resume):
@@ -1320,17 +2039,54 @@ def duck_finish(token):
     log("duck up")
 
 
+def duck_hold(seconds=5.0):
+    """Не включать музыку сразу: ещё seconds секунд после конца ответа."""
+    global duck_token
+    with play_lock:
+        if not player.get("ducked"):
+            return False
+        duck_token += 1
+        token = duck_token
+    timer = threading.Timer(seconds, duck_finish, args=(token,))
+    timer.daemon = True
+    timer.start()
+    log("duck hold %.0f" % seconds)
+    return True
+
+
 def duck_cancel(resume):
     with play_lock:
         return end_duck_locked(resume)
 
 
+def notify_local_stop(client):
+    # commandd отправляет только ctrl. Макс сам уведомляет обе службы.
+    if os.environ.get("YSE_PLAY") == "http" or client == "127.0.0.1" or client != speaker_ip():
+        return
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/v1/stop" % (PORT + 2), data=b"stop", timeout=0.6) as resp:
+            resp.read(256)
+    except OSError:
+        log("talk stop unavailable port=%s" % (PORT + 2))
+
+
 def ctrl(cmd):
+    global request_epoch
     if cmd == "toggle":
         with play_lock:
             paused = bool(player["paused"])
         cmd = "resume" if paused else "pause"
     with play_lock:
+        generation = player["gen"]
+        if cmd != "stop" and player["stopped"]:
+            log("player port=%s ctrl=%s ignored=stopped" % (PORT, cmd))
+            return False
+        if player["paused"] and cmd in ("next", "prev", "restart"):
+            log("player port=%s ctrl=%s ignored=paused" % (PORT, cmd))
+            return False
+        if cmd != "stop" and (player["proc"] is None or player["proc"].poll() is not None):
+            log("player port=%s ctrl=%s ignored=idle" % (PORT, cmd))
+            return False
         quiet = player["quiet"]
         player["quiet"] = False
         station = player["station"]
@@ -1342,8 +2098,12 @@ def ctrl(cmd):
     if cmd == "next" and station and now_id and not quiet:
         wave_event(person, "skip", now_id, batch, seconds)
     with play_lock:
+        if cmd != "stop" and (player["gen"] != generation or player["stopped"] or
+                              (player["paused"] and cmd in ("next", "prev", "restart"))):
+            return False
         proc = player["proc"]
         alive = proc is not None and proc.poll() is None
+        log("player port=%s ctrl=%s alive=%d paused=%d" % (PORT, cmd, alive, player["paused"]))
         if cmd == "pause" and alive:
             end_duck_locked(False)
             if not player["paused"]:
@@ -1353,7 +2113,7 @@ def ctrl(cmd):
                     os.killpg(proc.pid, signal.SIGSTOP)
                 player["paused"] = True
             return True
-        if cmd in ("play", "resume") and alive and (player["paused"] or player.get("ducked")):
+        if cmd in ("play", "resume") and alive and player["paused"]:
             end_duck_locked(False)
             if hasattr(proc, "resume"):
                 proc.resume()
@@ -1362,65 +2122,59 @@ def ctrl(cmd):
             player["paused"] = False
             player["stopped"] = False
             return True
-        if cmd in ("play", "resume") and not alive and player["tracks"]:
-            if player["index"] >= len(player["tracks"]) and not player["pending"]:
-                player["index"] = 0
-            launch_loop()
-            return True
         if cmd == "stop":
+            request_epoch += 1
             end_duck_locked(False)
             player["gen"] += 1
             kill_player()
-            player["paused"] = False
-            player["stopped"] = True
+            player.update(stopped=True, follow="", manual=False, tracks=[], pending=[], index=0,
+                          station="", batch_id="", now_id="", now_mark="", now_title="", now_artist="",
+                          lyrics="", title="", kind="", started=0.0)
             return True
-        if cmd == "next" and (player["tracks"] or player["pending"]):
+        if cmd == "restart" and alive:
+            player["manual"] = True
+            player["paused"] = False
+            player["stopped"] = False
+            kill_player()
+            return True
+        if cmd == "next" and alive and (player["tracks"] or player["pending"]):
             end_duck_locked(False)
             player["manual"] = True
             player["index"] = min(player["index"] + 1, len(player["tracks"]))
             player["paused"] = False
             player["stopped"] = False
-            if alive:
-                kill_player()
-            else:
-                launch_loop()
+            kill_player()
             return True
-        if cmd == "prev" and player["tracks"]:
+        if cmd == "prev" and alive and player["tracks"]:
             end_duck_locked(False)
             player["manual"] = True
             player["index"] = max(player["index"] - 1, 0)
             player["paused"] = False
             player["stopped"] = False
-            if alive:
-                kill_player()
-            else:
-                launch_loop()
+            kill_player()
             return True
     return False
 
 
-def mark(cmd):
+def mark(cmd, owner=None):
     if cmd not in ("like", "dislike"):
         return False
-    now = time.time()
-    with mark_lock:
-        if last_mark["cmd"] == cmd and now - last_mark["at"] < 2:
-            return True
-        last_mark["cmd"] = cmd
-        last_mark["at"] = now
     with play_lock:
-        person = player["person"]
+        listener = player["person"]
+        person = owner or listener
+        generation = player["gen"]
         track_id = player["now_mark"] or player["now_id"]
         plain = player["now_id"]
         station = player["station"]
         batch = player["batch_id"]
         started = player["started"] or 0
-    if cmd == "like":
-        duck_cancel(True)
-    else:
-        duck_cancel(False)
     if not person or not track_id:
         return False
+    key = (person, track_id, cmd)
+    with mark_lock:
+        if last_mark["key"] == key and time.monotonic() - last_mark["at"] < 2:
+            return True
+    duck_cancel(cmd == "like" or person != listener)
     seconds = max(0.0, time.time() - started) if started else 0.0
     try:
         client = client_for(person)
@@ -1441,10 +2195,17 @@ def mark(cmd):
     except Exception as exc:
         log("mark %s" % type(exc).__name__)
         return False
+    with mark_lock:
+        last_mark.update(key=key, at=time.monotonic())
+    # Оценка другого слушателя не меняет волну и очередь владельца воспроизведения.
+    if person != listener:
+        return True
     if station and plain:
         wave_event(person, cmd, plain, batch, seconds)
     if cmd == "dislike":
         with play_lock:
+            if player["gen"] != generation or player["now_id"] != plain:
+                return True
             player["quiet"] = True
         ctrl("next")
     return True
@@ -1587,12 +2348,20 @@ def take_login(login_id):
         }
         account = {
             "id": login_id,
+            "uid": item.get("uid"),
             "name": item.get("name") or "",
             "login": item.get("login") or "",
             "token": item["token"],
         }
+        try:
+            owner = save_profile(account, login=True)
+        except (ValueError, sqlite3.IntegrityError):
+            item.update(token="", error="Проверьте имя: один голос соответствует одному аккаунту Яндекса.")
+            return {"ready": "no", "error": item["error"]}
         item["token"] = ""
-        threading.Thread(target=share_account, args=(account, True), daemon=True).start()
+        body["id"] = owner
+        if os.environ.get("YSE_PLAY") == "http":
+            body.pop("token", None)
         return body
 
 
@@ -1668,11 +2437,12 @@ class Handler(BaseHTTPRequestHandler):
                 send(self, 200, start_login(body))
                 return
             if path == "/v1/who-id":
-                if not ID_RE.match(body):
+                owner = profile_id(body)
+                if not owner:
                     send(self, 400, {"error": "id"})
                     return
-                switch_person(body)
-                send(self, 200, {"ok": True, "id": body})
+                switch_person(owner)
+                send(self, 200, {"ok": True, "id": owner})
                 return
             if path == "/v1/who":
                 person_id = person_by_name(body)
@@ -1682,32 +2452,59 @@ class Handler(BaseHTTPRequestHandler):
                 switch_person(person_id)
                 send(self, 200, {"ok": True, "id": person_id})
                 return
-            if path == "/v1/playlist":
-                person_id = active_id()
-                if not person_id:
-                    send(self, 404, {"error": "плейлист не найден"})
+            if path in ("/v1/voice", "/v1/voice-mark", "/v1/voice-artist"):
+                if self.client_address[0] != "127.0.0.1":
+                    send(self, 403, {"error": "local"})
                     return
-                rows = playlist_rows(person_id)
-                found = choose_kind(body, rows)
-                if found:
-                    ok, title = begin(person_id, found)
-                else:
-                    query = artist_query(body)
-                    if len(query) < 3:
-                        send(self, 404, {"error": "не нашёл"})
+                try:
+                    request = json.loads(body)
+                    body, voice = request["text"], request["voice"]
+                    if not isinstance(body, str) or not isinstance(voice, str):
+                        raise ValueError()
+                    if path == "/v1/voice" and yse_route.intent(body) != "media":
+                        raise ValueError()
+                    if path == "/v1/voice-mark" and body not in ("like", "dislike"):
+                        raise ValueError()
+                except (KeyError, ValueError, TypeError):
+                    send(self, 400, {"error": "voice"})
+                    return
+            if path == "/v1/voice-mark":
+                accounts = music_accounts()
+                owner = person_by_name(voice, accounts) if voice else ""
+                if not owner and not voice and len(accounts) == 1:
+                    owner = next(iter(accounts))
+                if not owner:
+                    send(self, 404, {"error": "profile_missing" if voice else "unidentified"})
+                    return
+                send(self, 200, {"ok": mark(body, owner), "profile": "voice" if voice else "single"})
+                return
+            if path in ("/v1/playlist", "/v1/artist", "/v1/play", "/v1/voice", "/v1/voice-artist"):
+                global request_epoch
+                with play_lock:
+                    request_epoch += 1
+                    request_context.epoch = request_epoch
+                    request_context.ambient = path in ("/v1/playlist", "/v1/voice") and yse_route.ambient(body)
+                log("player port=%s request=%s source=%s" % (PORT, path, self.client_address[0]))
+            if path in ("/v1/playlist", "/v1/artist", "/v1/voice", "/v1/voice-artist"):
+                profile = "active"
+                try:
+                    if path in ("/v1/voice", "/v1/voice-artist"):
+                        person_id, body, profile = voice_target(body, voice)
+                    else:
+                        person_id = active_id()
+                    if not person_id:
+                        error = profile if profile in ("profile_missing", "voice_required") else "плейлист не найден"
+                        send(self, 404, {"error": error})
                         return
-                    try:
-                        client = client_for(person_id)
-                        tracks, title = open_artist(client, query) if client is not None else ([], "")
-                    except Exception as exc:
-                        log("artist %s" % type(exc).__name__)
-                        tracks, title = [], ""
-                    if not tracks:
-                        log("artist miss")
-                        send(self, 404, {"error": "не нашёл"})
-                        return
-                    ok, title = begin_tracks(person_id, tracks, title, "artist")
-                send(self, 200 if ok else 500, {"ok": ok, "title": title, "error": "" if ok else "в списке пусто"})
+                    opener = exact_artist if path in ("/v1/artist", "/v1/voice-artist") else open_phrase
+                    ok, title, error = opener(person_id, body)
+                except Exception as exc:
+                    log("play %s" % type(exc).__name__)
+                    ok, title, error = False, "", "service"
+                if not ok:
+                    send(self, 404, {"error": error or "не нашёл", "profile": profile})
+                    return
+                send(self, 200, {"ok": True, "title": title, "error": "", "profile": profile})
                 return
             if path == "/v1/play":
                 parts = body.split()
@@ -1717,7 +2514,11 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[1] not in ("wave", "likes") and not parts[1].isdigit():
                     send(self, 400, {"error": "play"})
                     return
-                ok, title = begin(parts[0], parts[1])
+                owner = profile_id(parts[0])
+                if not owner:
+                    send(self, 404, {"error": "нет такого человека"})
+                    return
+                ok, title = begin(owner, parts[1])
                 send(self, 200 if ok else 500, {"ok": ok, "title": title, "error": "" if ok else "в списке пусто"})
                 return
             if path == "/v1/duck":
@@ -1727,14 +2528,19 @@ class Handler(BaseHTTPRequestHandler):
                 if body == "up":
                     send(self, 200, {"ok": duck_cancel(True)})
                     return
+                if body == "hold":
+                    send(self, 200, {"ok": duck_hold()})
+                    return
                 send(self, 400, {"error": "duck"})
                 return
             if path == "/v1/ctrl":
-                if body not in ("pause", "play", "next", "prev", "stop"):
+                if body not in ("pause", "play", "next", "prev", "stop", "restart", "toggle"):
                     send(self, 400, {"error": "ctrl"})
                     return
-                ctrl(body)
-                send(self, 200, {"ok": True})
+                log("player port=%s request=ctrl cmd=%s source=%s" % (PORT, body, self.client_address[0]))
+                if body == "stop":
+                    notify_local_stop(self.client_address[0])
+                send(self, 200, {"ok": ctrl(body)})
                 return
             if path == "/v1/mark":
                 if body not in ("like", "dislike"):
@@ -1759,8 +2565,8 @@ class Handler(BaseHTTPRequestHandler):
                 send(self, 200, take_login(login_id))
                 return
             if parsed.path == "/v1/playlists":
-                person_id = parse_qs(parsed.query).get("id", [""])[0]
-                rows = playlist_rows(person_id)
+                person_id = profile_id(parse_qs(parsed.query).get("id", [""])[0])
+                rows = playlist_rows(person_id) if person_id else None
                 if rows is None:
                     send(self, 404, {"error": "нет музыки"})
                     return
@@ -1770,18 +2576,7 @@ class Handler(BaseHTTPRequestHandler):
                 send(self, 200, now_state())
                 return
             if parsed.path == "/v1/people":
-                account = load_account()
-                if not account:
-                    send(self, 200, {"who": "", "people": []})
-                    return
-                send(self, 200, {
-                    "who": account["id"],
-                    "people": [{
-                        "id": account["id"],
-                        "name": account.get("name") or "Яндекс",
-                        "login": account.get("login") or "",
-                    }],
-                })
+                send(self, 200, people_view())
                 return
         except Exception as exc:
             log("get fail %s" % type(exc).__name__)

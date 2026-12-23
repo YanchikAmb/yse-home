@@ -7,6 +7,8 @@ import datetime
 import difflib
 import io
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import queue
@@ -24,15 +26,23 @@ import urllib.parse
 import urllib.request
 import uuid
 import wave
+
+if __name__ == "__main__":
+    # yse_life.talk() должен видеть текущий ответ, не второй экземпляр сервера.
+    sys.modules["yse_talk"] = sys.modules[__name__]
+
+import yse_life
+import yse_route
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import websockets
+from websockets.exceptions import WebSocketException
 
 HOST = "0.0.0.0"
 BASE = int(os.environ.get("YSE_BASE", "18765"))
 PORT = BASE + 3
 MUSIC_URL = "http://127.0.0.1:%d" % (BASE + 1)
-HA_URL = os.environ.get("YSE_HA_URL", "").rstrip("/")
+HA_FILE = "/storage/yse/ha.url"
 
 
 def demo_token():
@@ -52,7 +62,39 @@ VOICE = {
     "dmitry": "zahar",
     "svetlana": "oksana",
 }
-SPEAKER = ["/storage/yse/bin/yse-ssh", os.environ.get("YSE_SPEAKER", "192.168.209.105")]
+SPEAKER = ["/storage/yse/bin/yse-ssh", os.environ.get("YSE_SPEAKER", "")]
+
+
+def _client_ok(client):
+    """Кому можно слать команды на этот talk: самой колонке (YSE_SPEAKER/текущий peer),
+    loopback и служебным адресам прокси. Озвучка из панели Макса проксируется через шим
+    и приходит не с адреса колонки, а со служебного — иначе был бы ложный 403."""
+    allowed = {"127.0.0.1", SPEAKER[1]}
+    try:
+        import yse_peer
+        cur = yse_peer.current()
+        if cur:
+            allowed.add(cur)
+        allowed |= yse_peer._service_ips()
+    except Exception:
+        pass
+    for key in ("YSE_IP", "YSE_SHIM_IP", "YSE_HOST_IP"):
+        value = (os.environ.get(key) or "").strip()
+        if not value:
+            continue
+        allowed.add(value)
+        # Проксирование идёт через стенд (YSE_IP) и соседний macvlan-шим (YSE_IP ± 1),
+        # поэтому talk видит не адрес колонки, а один из этих инфраструктурных адресов.
+        parts = value.split(".")
+        if len(parts) == 4 and parts[3].isdigit():
+            last = int(parts[3])
+            for nb in (last - 1, last + 1):
+                if 0 <= nb <= 255:
+                    allowed.add(".".join(parts[:3] + [str(nb)]))
+    host = re.match(r"https?://([^/:]+)", ha_url() or "")
+    if host:
+        allowed.add(host.group(1))
+    return client in allowed
 
 
 def speaker_ip():
@@ -78,6 +120,44 @@ def log(text):
     print(text, flush=True)
 
 
+_voice_log = logging.getLogger("yse.voice")
+_voice_log.propagate = False
+_voice_ctx = threading.local()
+_listening = {}
+_listen_lock = threading.Lock()
+
+
+def start_voice_log():
+    if os.environ.get("YSE_PLAY") != "http":
+        return
+    try:
+        folder = os.environ.get("YSE_TRACE_DIR", "/storage/yse/run")
+        os.makedirs(folder, exist_ok=True)
+        handler = RotatingFileHandler(os.path.join(folder, "talk-%d.jsonl" % BASE),
+                                      maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+        _voice_log.addHandler(handler)
+        _voice_log.setLevel(logging.INFO)
+        voice_event("startup", sid="service")
+    except OSError as exc:
+        log("voice log unavailable: " + type(exc).__name__)
+
+
+def voice_event(stage, sid=None, **fields):
+    """Только этапы и измерения. Не писать PCM, тексты, заголовки или сообщения исключений."""
+    sid = sid or getattr(_voice_ctx, "sid", None)
+    if not sid:
+        return
+    row = dict(ts=round(time.time(), 3), base=BASE, sid=sid, stage=stage, **fields)
+    if sid == getattr(_voice_ctx, "sid", None):
+        row["ms"] = round((time.monotonic() - _voice_ctx.start) * 1000)
+    _voice_log.info(json.dumps(row, separators=(",", ":")))
+
+
+def phrase_cancelled():
+    flag = getattr(_voice_ctx, "cancel", None)
+    return flag is not None and flag.is_set()
+
+
 def speaker_text(command):
     try:
         proc = subprocess.run(
@@ -89,13 +169,27 @@ def speaker_text(command):
     return proc.stdout.decode("utf-8", "replace").strip()
 
 
+def music_account_token():
+    try:
+        with open("/storage/yse/music-account.json", encoding="utf-8") as fh:
+            account = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(account, dict):
+        return ""
+    token = str(account.get("token") or "").strip()
+    if not token or any(ch in token for ch in "\r\n") or len(token) > 2000:
+        return ""
+    return token
+
+
 def person_token():
     if os.environ.get("YSE_PLAY") == "http":
-        return ""
+        return music_account_token()
     who = speaker_text("cat %s/settings/music.who" % ROOT)
     if len(who) != 8:
         return ""
-    return speaker_text("cat %s/people/%s/token" % (ROOT, who))
+    return speaker_text("cat %s/people/%s/token" % (ROOT, who)) or music_account_token()
 
 
 page_key = {"value": ""}
@@ -154,6 +248,7 @@ def missed_sentence():
 
 
 def publish_heard(phrase):
+    yse_life.note_heard(phrase)
     text = (phrase or "").replace("\r", " ").replace("\n", " ").strip()
     if not text:
         text = "не расслышала"
@@ -173,10 +268,31 @@ def publish_heard(phrase):
     threading.Thread(target=work, daemon=True).start()
 
 
-def ha_post(path, body, content_type="application/json", timeout=4):
-    """POST в компонент yse_station с ключом страницы колонки. None — HA недоступен или ключ не принят."""
+def ha_url():
+    """Адрес Home Assistant со страницы сервиса. Пусто, пока его там не вписали."""
+    now = time.time()
+    item = speaker_cache.get("ha-url")
+    if item and now - item[0] < 5:
+        return item[1]
+    url = ""
+    try:
+        url = open(HA_FILE, encoding="utf-8").read().strip().rstrip("/")
+    except OSError:
+        url = ""
+    if not url.startswith(("http://", "https://")) or any(ch.isspace() for ch in url):
+        url = ""
+    speaker_cache["ha-url"] = (now, url)
+    return url
+
+
+def ha_post(path, body, content_type="application/json", timeout=4, hold=True):
+    """POST в компонент yse_station с ключом страницы колонки. None — HA недоступен или ключ не принят.
+
+    hold=False — фоновый опрос. Его отказ не откладывает следующую фразу человека.
+    """
     global ha_skip_until
-    if not HA_URL or time.time() < ha_skip_until:
+    url = ha_url()
+    if not url or (hold and time.time() < ha_skip_until):
         return None
     for _ in range(2):
         if not page_key["value"]:
@@ -191,7 +307,7 @@ def ha_post(path, body, content_type="application/json", timeout=4):
             page_key["value"] = tok or speaker_text("cat %s/token" % ROOT)
         if not page_key["value"]:
             return None
-        req = urllib.request.Request(HA_URL + path, data=body, method="POST", headers={
+        req = urllib.request.Request(url + path, data=body, method="POST", headers={
             "Content-Type": content_type, "X-Token": page_key["value"]})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -206,7 +322,8 @@ def ha_post(path, body, content_type="application/json", timeout=4):
             log("ha fail %s %s" % (path, type(exc).__name__))
             return None
     log("ha key refused")
-    ha_skip_until = time.time() + 600
+    if hold:
+        ha_skip_until = time.time() + 600
     return None
 
 
@@ -224,7 +341,47 @@ SETTING_FILES = ("stt.txt", "nn.txt", "llm.url", "llm.model", "persona.txt", "wa
                  "news.txt", "news.url", "news.model", "news.key")
 
 
+def speaker_http_settings():
+    """Макс отдаёт страницу по HTTP. SSH к нему часто закрыт, файлы настроек читаются оттуда."""
+    ip = speaker_ip()
+    if not ip:
+        return None
+    try:
+        with urllib.request.urlopen("http://%s:18080/api/settings" % ip, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("stt"):
+        return None
+    fields = {
+        "stt.txt": data.get("stt"),
+        "nn.txt": data.get("nn"),
+        "voice.txt": data.get("voice"),
+        "wake.txt": data.get("wake"),
+        "persona.txt": data.get("persona"),
+        "news.txt": data.get("news"),
+        "llm.url": data.get("llm_url"),
+        "llm.model": data.get("llm_model"),
+        "news.url": data.get("news_url"),
+        "news.model": data.get("news_model"),
+    }
+    out = {}
+    for name, value in fields.items():
+        limit = 3000 if name == "persona.txt" else 300
+        out[name] = " ".join(str(value or "").split())[:limit]
+    return out
+
+
 def speaker_settings():
+    if os.environ.get("YSE_PLAY") == "http":
+        now = time.time()
+        item = speaker_cache.get("settings-http")
+        if item and now - item[0] < 5:
+            return item[1]
+        got = speaker_http_settings()
+        if got:
+            speaker_cache["settings-http"] = (now, got)
+            return got
     folder = os.environ.get("YSE_SETTINGS", "").strip()
     if folder:
         out = {}
@@ -329,12 +486,16 @@ def clock_fields():
 
 
 def speaker_clock():
+    moscow = datetime.timezone(datetime.timedelta(hours=3))
+    # Макс по SSH часто молчит: 8 с таймаута перед каждым ответом Google.
+    if os.environ.get("YSE_PLAY") == "http":
+        return datetime.datetime.now(moscow)
     raw = speaker_text("date +%s")
     try:
         stamp = int(raw)
     except ValueError:
-        return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
-    return datetime.datetime.fromtimestamp(stamp, datetime.timezone(datetime.timedelta(hours=3)))
+        return datetime.datetime.now(moscow)
+    return datetime.datetime.fromtimestamp(stamp, moscow)
 
 
 _ONES_M = "ноль один два три четыре пять шесть семь восемь девять".split()
@@ -381,6 +542,8 @@ def clock_sentence(moment):
 
 
 def is_clock_question(phrase):
+    if yse_route.norm(phrase) in ("время", "время сейчас", "скажи время"):
+        return True
     text = " ".join(phrase.lower().replace("ё", "е").replace("?", " ").replace("!", " ").split())
     if any(word in text for word in ("будильник", "таймер", "через", "остал")):
         return False
@@ -476,9 +639,9 @@ def ogg_piece(blob):
     return b""
 
 
-async def tts_ogg(token, text, voice):
+async def tts_feed(token, text, voice, put):
+    """Куски ogg по мере прихода. put(None) — конец."""
     device = str(uuid.uuid4())
-    audio = bytearray()
     async with websockets.connect(
         "wss://voiceservices.yandex.net/uni.ws", open_timeout=8, max_size=8_000_000
     ) as ws:
@@ -500,20 +663,46 @@ async def tts_ogg(token, text, voice):
             except (asyncio.TimeoutError, websockets.ConnectionClosed):
                 break
             if isinstance(msg, bytes):
-                audio += ogg_piece(msg)
+                piece = ogg_piece(msg)
+                if piece:
+                    put(piece)
                 continue
             data = json.loads(msg)
-            if "streamcontrol" in data and audio:
+            if "streamcontrol" in data:
                 break
             header = (data.get("directive") or {}).get("header") or {}
             if header.get("name") == "EventException":
-                return b""
-    return bytes(audio)
+                break
+    put(None)
 
 
-def music_post(path, body):
+def tts_ogg_pieces(token, text, voice):
+    box = queue.Queue()
+
+    def run():
+        try:
+            asyncio.run(tts_feed(token, text, voice, box.put))
+        except Exception as exc:
+            box.put(exc)
+            box.put(None)
+
+    threading.Thread(target=run, daemon=True).start()
+    while True:
+        item = box.get()
+        if item is None:
+            return
+        if isinstance(item, Exception):
+            raise item
+        yield item
+
+
+def tts_ogg(token, text, voice):
+    return b"".join(tts_ogg_pieces(token, text, voice))
+
+
+def music_post(path, body, url=None):
     req = urllib.request.Request(
-        MUSIC_URL + path, data=body.encode("utf-8"), method="POST"
+        (url or MUSIC_URL) + path, data=body.encode("utf-8"), method="POST"
     )
     try:
         urllib.request.urlopen(req, timeout=3).read()
@@ -521,9 +710,9 @@ def music_post(path, body):
         return
 
 
-def music_ask(path, body, timeout=40):
+def music_ask(path, body, timeout=40, url=None):
     """(код ответа, json) службы музыки; (0, {}) — служба не ответила."""
-    req = urllib.request.Request(MUSIC_URL + path, data=body.encode("utf-8"), method="POST")
+    req = urllib.request.Request((url or MUSIC_URL) + path, data=body.encode("utf-8"), method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
@@ -536,76 +725,272 @@ def music_ask(path, body, timeout=40):
         return 0, {}
 
 
-MUSIC_MINE = ("мою", "мой", "моя", "мое", "мне")
-PLAY_VERB = re.compile(r"^(включи|включите|поставь|поставьте|запусти|запустите|играй|сыграй)\b")
-
-
 def music_kind(phrase):
-    """Как общее ухо Станции (ear.c act_on): "list" — плейлист/волна/исполнитель, "who" — «музыку Маши»,
-    "like"/"dislike", "play" — «включи <что-то>», решается после HA."""
-    t = " ".join(re.sub(r"[^\w\s-]", " ", phrase.lower().replace("ё", "е")).split())
-    words = t.split()
-    if not words or re.search(r"свет|телевизор|блютуз|будильник|громкост", t):
+    t = yse_route.norm(phrase)
+    mark = yse_route.mark_action(t)
+    if mark:
+        return mark, t
+    if yse_route.intent(t) != "media":
         return "", ""
-    if len(words) <= 3 and (t.endswith("дизлайк") or "не нравится" in t):
-        return "dislike", t
-    if len(words) <= 3 and re.fullmatch(r"(поставь |мне )?(лайк|нравится)( пожалуйста)?", t):
-        return "like", t
-    mine = re.search(r"\b(мою|мой|моя|мое|моё|мне)\b", t) and "волн" not in t and re.search(r"музык|плейлист", t)
-    if not re.search(r"\b(включи|включите|поставь|поставьте|запусти|запустите|играй|сыграй|давай)\b", t) \
-            and not re.match(r"(музык|плейлист|волн)", t) and not mine:
-        return "", ""
-    m = re.search(r"\bмузык[уаи]\b(.*)", t)
-    if m:
-        name = [w for w in m.group(1).split() if w not in MUSIC_MINE and w != "пожалуйста"]
-        if name:
-            return "who", " ".join(name)
-        if mine:
-            return "mine", ""
+    mode, value = yse_route.music_request(t)
+    if mode == "likes":
+        return "mine", t
+    if mode == "playlist" and not value:
+        return "ask_playlist", t
+    if mode or re.search(r"\b(?:музык[уаи]|плейлист|волн\w*)\b", t):
         return "list", t
-    if re.search(r"плейлист", t) and mine:
-        skip = MUSIC_MINE + ("включи", "включите", "поставь", "поставьте", "запусти", "запустите",
-                             "играй", "сыграй", "давай", "пожалуйста", "плейлист")
-        rest = [w for w in t.split() if w not in skip]
-        if not rest:
-            return "mine", ""
-    if re.search(r"плейлист|\bволн", t):
-        return "list", t
-    if PLAY_VERB.match(t) and len(words) >= 2:
+    if len(t.split()) >= 2:
         return "play", t
     return "", ""
 
 
-def music_answer(kind, text, person=None):
-    """Пустая строка — музыка пошла, говорить ничего не надо. Иначе текст для ответа."""
-    if kind == "mine":
-        if not person:
-            return "Не узнала, кто говорит."
-        code, _data = music_ask("/v1/who", person[0])
-        if code != 200:
-            return "Не нашла твою музыку."
-        code, data = music_ask("/v1/playlist", "мне нравится")
-        log("music mine %s %d %s" % (person[0], code, (data.get("title") or data.get("error") or "")[:40]))
-        if code == 200 and data.get("ok"):
-            return ""
-        if code == 0:
-            return "Музыка сейчас не отвечает."
-        return "Не нашла твою музыку."
-    if kind in ("like", "dislike"):
-        music_ask("/v1/mark", kind)
+# Служебные слова фразы, не название. Предлог поэтому не считается именем песни:
+# «на улице снег» не музыка, «xolidayboy скандал» — музыка, пока разговор уже про неё.
+MUSIC_FUNCTION = {
+    "а", "и", "ну", "да", "не", "ни", "же", "ли", "бы", "то", "вот", "там", "тут",
+    "на", "в", "во", "по", "за", "из", "от", "до", "у", "к", "с", "со", "о", "об", "про", "для",
+    "ты", "вы", "я", "мы", "он", "она", "они", "оно", "мне", "меня", "тебе", "тебя", "вам", "вас",
+    "ему", "ей", "им", "уже", "ещё", "еще", "только", "просто", "пожалуйста", "давай",
+    "есть", "нет", "была", "было", "был", "будь", "же",
+}
+MUSIC_POINT = {
+    "он", "она", "оно", "они", "его", "ее", "её", "ему", "ей", "им", "их",
+    "это", "этот", "эта", "эту", "этого", "этом",
+}
+MUSIC_QUESTION = {
+    "что", "кто", "как", "где", "когда", "почему", "зачем", "какая", "какой", "какие",
+    "какое", "сколько", "куда",
+}
+MUSIC_PLAY = {
+    "включи", "включите", "поставь", "поставьте", "запусти", "запустите", "играй", "сыграй", "давай",
+}
+MUSIC_SERVICE = ("музык", "песн", "трек", "плейлист", "исполн", "артист", "яндекс", "альбом", "волн")
+
+
+def music_topic():
+    """Последняя реплика этого разговора была про плеер."""
+    turns = recent_turns(45)
+    return bool(turns and turns[-1].get("route") == "music" and not turns[-1].get("assistant"))
+
+
+MUSIC_CONTROL = (
+    "стоп", "хватит", "замолч", "пауз", "дальше", "назад", "выключ", "останов",
+    "следующ", "предыдущ", "пропуст", "заново",
+)
+
+
+def music_control_word(word):
+    return any(word.startswith(stem) for stem in MUSIC_CONTROL)
+
+
+def music_service_word(word):
+    return any(word.startswith(stem) for stem in MUSIC_SERVICE)
+
+
+def music_name_words(phrase):
+    """Слова, которые могут быть именем. Предлоги, местоимения и «песню/яндекс» — нет."""
+    found = []
+    for word in spoken(phrase).split():
+        if word in MUSIC_FUNCTION or word in MUSIC_POINT or word in MUSIC_PLAY or word in MUSIC_QUESTION:
+            continue
+        if music_service_word(word) or music_control_word(word):
+            continue
+        if len(word) >= 3 or word.isdigit():
+            found.append(word)
+    return found
+
+
+def playing_artist():
+    try:
+        with urllib.request.urlopen(MUSIC_URL + "/v1/now", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except (OSError, ValueError):
         return ""
-    if kind == "who":
-        code, _data = music_ask("/v1/who", text)
-        if code == 200:
-            return ""
-    code, data = music_ask("/v1/playlist", text)
-    log("music %s %d %s" % (kind, code, (data.get("title") or data.get("error") or "")[:40]))
+    if data.get("state") not in ("play", "pause"):
+        return ""
+    return " ".join(str(data.get("artist") or "").split())
+
+
+def last_music_query():
+    """Прошлый запрос, который называл музыку и который плеер принял."""
+    for row in reversed(recent_turns(GLUE_IDLE)):
+        if row.get("route") != "music" or (row.get("assistant") or "").strip():
+            continue
+        asked = row.get("asked") or row.get("user") or ""
+        if music_name_words(asked):
+            return asked
+    return ""
+
+
+def music_fill(text):
+    """Местоимение — текущий исполнитель. Фраза без нового имени повторяет прошлый запрос."""
+    if music_name_words(text):
+        artist = playing_artist()
+        if not artist or not any(word in MUSIC_POINT for word in spoken(text).split()):
+            return text
+        filled = []
+        used = False
+        for word in spoken(text).split():
+            if not used and word in MUSIC_POINT:
+                filled.extend(spoken(artist).split())
+                used = True
+            else:
+                filled.append(word)
+        return " ".join(filled)
+    if music_topic() and any(w in MUSIC_POINT for w in spoken(text).split()):
+        return last_music_query() or text
+    return text
+
+
+def music_move(phrase):
+    """«Дальше» и «назад», пока играет музыка. Длинную фразу не трогаем."""
+    text = spoken(phrase)
+    words = text.split()
+    if not words or len(words) > 4:
+        return ""
+    if any(word in ("что", "как", "почему", "зачем", "куда", "когда") for word in words):
+        return ""
+    if text in ("заново", "сначала", "начни сначала", "с начала") or words[-1] == "заново":
+        return "restart"
+    if words[-1] in ("играй", "продолжи", "продолжай") or text in (
+            "верни музыку", "продолжай играть", "продолжи музыку", "продолжай музыку", "возобнови", "возобнови музыку"):
+        return "play"
+    if any(word.startswith("пропуст") for word in words):
+        return "next"
+    if words[-1] in ("дальше", "следующий", "следующая", "следующую", "вперед") or any(
+        word.startswith("следующ") for word in words
+    ):
+        return "next"
+    if words[-1] in ("назад", "предыдущий", "предыдущая", "предыдущую") or any(
+        word.startswith("предыдущ") for word in words
+    ):
+        return "prev"
+    return ""
+
+
+HOME_STEMS = (
+    "свет", "ламп", "люстр", "розет", "реле", "штор", "карниз",
+    "телевизор", "телевиз", "пристав", "вентилят", "обогрев", "кондиц",
+    "чайник", "пылесос", "камер", "кран", "ворот", "гараж", "замок",
+    "диммер", "подсвет", "ночник", "увлажн", "очистит", "духов",
+    "посудомо", "стирал", "холодиль", "кофемаш", "робот", "вытяжк",
+    "водонагрев", "конвектор",
+)
+
+
+def home_noun(phrase):
+    """Предмет дома: такую фразу сначала отдаём дому, а не поиску музыки."""
+    for word in spoken(phrase).split():
+        if any(word.startswith(stem) for stem in HOME_STEMS):
+            return True
+    return False
+
+
+def music_hold(phrase):
+    """Остановка и пауза плеера. «Выключи свет» сюда не попадает."""
+    if home_noun(phrase):
+        return ""
+    text = spoken(phrase)
+    words = text.split()
+    if not words:
+        return ""
+    about = bool(re.search(r"музык|плеер|песн|трек", text))
+    bare = text in (
+        "выключи", "выключись", "останови", "остановись",
+        "стоп", "хватит", "замолчи", "отбой", "выруби", "пауза", "паузу",
+    )
+    if not (bare or about or "пауз" in text):
+        return ""
+    playing = music_is_on()
+    if "пауз" in text and (about or bare or (playing and len(words) <= 4)):
+        return "pause"
+    stop = bool(re.match(
+        r"^(выключи|выключись|останови|остановись|стоп|хватит|замолчи|отбой|выруби)\b", text
+    ))
+    if stop and (about or (bare and playing)):
+        return "stop"
+    return ""
+
+
+def music_is_on():
+    try:
+        with urllib.request.urlopen(MUSIC_URL + "/v1/now", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except (OSError, ValueError):
+        return False
+    return data.get("state") in ("play", "pause")
+
+
+def music_now_ask(phrase):
+    """«Что играет» — свой плеер, не Google."""
+    t = spoken(phrase)
+    if not t or home_noun(phrase):
+        return False
+    if re.search(r"\b(включи|поставь|запусти|играй)\b", t):
+        return False
+    return bool(re.fullmatch(
+        r"(кто это играет|что это играет|что (сейчас )?играет|"
+        r"что за (мелодия|песн\w*|трек|музык)|"
+        r"какая (песн\w*|мелодия)|какой трек|кто (поет|поёт))( сейчас)?( играет)?",
+        t,
+    ))
+
+
+def music_now_text():
+    try:
+        with urllib.request.urlopen(MUSIC_URL + "/v1/now", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except (OSError, ValueError):
+        return "Музыка сейчас не отвечает."
+    title = (data.get("title") or "").strip()
+    artist = (data.get("artist") or "").strip()
+    if data.get("state") not in ("play", "pause") or not (title or artist):
+        return "Сейчас ничего не играет."
+    if artist and title:
+        return "Сейчас играет %s, %s." % (artist, title)
+    return "Сейчас играет %s." % (title or artist)
+
+
+def music_answer(kind, text, person=None, url=None):
+    """Пустая строка — музыка пошла, говорить ничего не надо. Иначе текст для ответа."""
+    if kind == "play":
+        text = music_fill(text)
+    mode = yse_route.music_request(text)[0] or kind
+    path = "/v1/voice"
+    if kind in ("like", "dislike"):
+        path, text = "/v1/voice-mark", kind
+    elif kind == "artist":
+        path = "/v1/voice-artist"
+    # Имя и объект в одном запросе: не переключаем текущую очередь до успешного выбора.
+    payload = json.dumps({"text": text, "voice": person[0] if person else ""}, ensure_ascii=False)
+    code, data = music_ask(path, payload, url=url)
+    info = {"object": mode, "status": code, "profile": data.get("profile", ""),
+            "ok": bool(data.get("ok")), "error": data.get("error", "")[:50]}
+    _decision.info = dict(getattr(_decision, "info", {}), music=info)
+    log("music %s" % info)
     if code == 200 and data.get("ok"):
         return ""
     if code == 0:
         return "Музыка сейчас не отвечает."
-    if data.get("error") == "плейлист не найден":
+    error = data.get("error")
+    if error == "unidentified":
+        return "Не узнала голос, поэтому не стала менять оценки."
+    if error == "voice_required":
+        return "Не узнала голос. Чью музыку включить?"
+    if error == "profile_missing":
+        return "Для этого голоса не найден профиль Яндекс Музыки. Войдите под тем же именем на странице колонки."
+    if kind in ("like", "dislike"):
+        return "Не получилось оценить трек."
+    if error == "playlist_missing":
+        return "Такого плейлиста в коллекции нет."
+    if error == "в списке пусто":
+        return "В этом плейлисте нет доступных треков."
+    if error == "service":
+        return "Яндекс Музыка сейчас не отвечает."
+    if error == "плейлист не найден":
         return "Сначала войдите в Яндекс Музыку на странице колонки."
+    if kind == "artist":
+        return "Уточните устройство или скажите «включи песню» и название."
     return "Не нашла такую музыку."
 
 
@@ -632,7 +1017,7 @@ def player_argv(channels):
 
 
 def play_raw(chunks, channels):
-    """s16le 48 кГц кусками, пока они приходят; музыка приглушена всё это время."""
+    """s16le 48 кГц кусками. Музыка тише всё время ответа и ещё 5 секунд после него."""
     started = time.time()
     sent = 0
     quiet = {"run": True}
@@ -646,17 +1031,20 @@ def play_raw(chunks, channels):
                     return
                 music_post("/v1/duck", "down")
 
-    music_post("/v1/duck", "down")
-    threading.Thread(target=keep_quiet, daemon=True).start()
-    threading.Thread(target=listen_barge, args=(quiet, lock), daemon=True).start()
-    play = subprocess.Popen(player_argv(channels), stdin=subprocess.PIPE)
+    # Слово и короткие команды слушает колонка. Не запускаем второй ASR поверх ответа.
+    args = player_argv(channels)
     with turn_lock:
+        if turn["cut"]:
+            return 1
+        play = subprocess.Popen(args, stdin=subprocess.PIPE)
         turn["procs"] = [play]
     try:
+        music_post("/v1/duck", "down")
+        threading.Thread(target=keep_quiet, daemon=True).start()
         for chunk in chunks:
             if turn["cut"]:
                 raise BrokenPipeError
-            play.stdin.write(chunk)
+            play.stdin.write(yse_life.quiet(chunk))
             play.stdin.flush()
             sent += len(chunk)
         play.stdin.close()
@@ -671,8 +1059,14 @@ def play_raw(chunks, channels):
             play.kill()
             play.wait(timeout=5)
         log("pace %.1f %.1f" % (sent / (96000.0 * channels), time.time() - started))
+        voice_event("playback", frames=sent // (channels * 2), rc=play.returncode, cut=turn["cut"])
+        if not turn["cut"]:
+            yse_life.note_output(bool(sent) and play.returncode == 0)
         return 1 if turn["cut"] else (play.returncode or 0)
-    except (BrokenPipeError, OSError):
+    except (BrokenPipeError, OSError) as exc:
+        voice_event("playback_error", error=type(exc).__name__)
+        if not turn["cut"]:
+            yse_life.note_output(False)
         if play.poll() is None:
             play.kill()
         play.wait(timeout=5)
@@ -683,75 +1077,12 @@ def play_raw(chunks, channels):
         with lock:
             quiet["run"] = False
             if not turn["cut"]:
-                music_post("/v1/duck", "up")
+                # Ответ уже доигран. Музыка возвращается только через 5 секунд.
+                music_post("/v1/duck", "hold")
 
 
 turn = {"busy": False, "cut": False, "procs": []}
 turn_lock = threading.Lock()
-
-
-def clean_tail(seconds=2.0):
-    """Последние секунды очищенного микрофона. Свой голос колонки из него уже вычтен."""
-    try:
-        proc = subprocess.run(
-            SPEAKER + ["cat /data/opt/yandex-station/clean.ring"],
-            capture_output=True, timeout=4,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return b""
-    data = proc.stdout
-    if len(data) < 16:
-        return b""
-    magic, cap, pos, _pad = struct.unpack_from("<IIII", data, 0)
-    if magic != 0x524E4759 or cap < 16000 or pos < 16000:
-        return b""
-    if 16 + cap * 2 > len(data):
-        return b""
-    need = min(int(16000 * seconds), cap)
-    out = bytearray()
-    for i in range(need):
-        at = (pos - need + i) & (cap - 1)
-        out += data[16 + at * 2:18 + at * 2]
-    return bytes(out)
-
-
-def is_barge(said, wake):
-    """Короткое «стоп» или слово пробуждения. Длинная фраза — это свой голос, его не берём."""
-    text = " ".join((said or "").lower().replace("ё", "е").replace(",", " ").split())
-    words = text.split()
-    if not words or len(words) > 4:
-        return False
-    if is_stop(text):
-        return True
-    wake = " ".join((wake or "").lower().replace("ё", "е").split())
-    return bool(wake) and wake in words
-
-
-def listen_barge(active, lock):
-    """Пока колонка говорит, раз в полторы секунды слушает «стоп» и слово пробуждения."""
-    wake = (speaker_settings().get("wake.txt") or "").strip()
-    while True:
-        time.sleep(1.6)
-        with lock:
-            if not active["run"]:
-                return
-        if turn["cut"]:
-            return
-        try:
-            said = hear_text(clean_tail())
-        except Exception as exc:
-            log("barge hear fail %s" % type(exc).__name__)
-            continue
-        if not is_barge(said, wake):
-            continue
-        log("barge hear %s" % said)
-        stopped = is_stop(said)
-        cut_turn()
-        if stopped:
-            music_post("/v1/duck", "up")
-        else:
-            speaker_text("echo %d > %s/hear.go" % (int(time.time() * 1000), ROOT))
-        return
 
 
 VOL_UP = re.compile(r"((сделай|сделайте|еще|чуть|немного|намного|гораздо|сильно|музыку|звук|по)\s+)*"
@@ -792,12 +1123,39 @@ def volume_command(phrase):
 
 
 def volume_now():
+    if os.environ.get("YSE_PLAY") == "http":
+        ip = speaker_ip()
+        if not ip:
+            return -1
+        try:
+            with urllib.request.urlopen("http://%s:18080/api/volume" % ip, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+            return max(0, min(100, int(data["volume"])))
+        except (OSError, ValueError, TypeError, KeyError):
+            return -1
     m = re.search(r"Playback (\d+) \[", speaker_text("amixer -c 0 sget Master"))
     return int(m.group(1)) * 100 // 255 if m else -1
 
 
 def set_volume(percent):
     percent = max(0, min(100, int(percent)))
+    if os.environ.get("YSE_PLAY") == "http":
+        ip = speaker_ip()
+        ok = False
+        if ip:
+            req = urllib.request.Request(
+                "http://%s:18080/api/volume" % ip,
+                data=str(percent).encode("ascii"),
+                method="POST",
+                headers={"Content-Type": "text/plain"},
+            )
+            try:
+                urllib.request.urlopen(req, timeout=2).read()
+                ok = True
+            except OSError:
+                ok = False
+        log("volume %d %s" % (percent, "http" if ok else "fail"))
+        return percent if ok else -1
     mixer = (percent * 255 + 50) // 100
     speaker_text(
         "amixer -c 0 set Master %d >/dev/null 2>&1; echo 'volume %d' > %s/house.cmd; "
@@ -830,17 +1188,24 @@ def volume_answer(phrase):
     if kind == "ask":
         return "Громкость %d процентов." % now if now >= 0 else "Не знаю, какая сейчас громкость."
     if kind == "step":
-        if re.search(r"громче|тише", phrase.lower()) or commandd_did_volume():
+        # На Максе нет commandd: «громче» и «тише» ставит сам talk через страницу колонки.
+        if os.environ.get("YSE_PLAY") != "http" and (
+            re.search(r"громче|тише", phrase.lower()) or commandd_did_volume()
+        ):
             log("volume by commandd")
             return ""
-        set_volume((now if now >= 0 else 30) + value)
+        if set_volume((now if now >= 0 else 30) + value) < 0:
+            return "Не смог изменить громкость."
         return ""
-    set_volume(value)
+    if set_volume(value) < 0:
+        return "Не смог изменить громкость."
     return ""
 
 
-def cut_turn():
+def cut_turn(sid=None):
     with turn_lock:
+        if sid is not None and sid != turn.get("sid"):
+            return False
         was = turn["busy"] and not turn["cut"]
         if was:
             turn["cut"] = True
@@ -881,11 +1246,18 @@ def recent_turns(idle=MEMORY_IDLE):
     return dialog["turns"]
 
 
+_decision = threading.local()
+
+
 def remember(phrase, asked, answer, route, person, spent):
+    yse_life.note_answer(answer)
     now = time.time()
     turn_row = {"t": round(now, 1), "user": phrase[:400], "asked": asked[:400], "assistant": answer[:800],
                 "route": route, "person": person[0] if person else "",
                 "score": round(person[1], 3) if person else None}
+    pending = getattr(_decision, "info", {}).get("music_pending")
+    if route == "music" and pending:
+        turn_row["music_pending"] = pending
     with dialog_lock:
         dialog["turns"] = (recent_turns() + [turn_row])[-20:]
         dialog["at"] = now
@@ -894,7 +1266,8 @@ def remember(phrase, asked, answer, route, person, spent):
             with open(os.path.join(DIALOG_DIR, "state.json.tmp"), "w", encoding="utf-8") as fh:
                 json.dump(dialog, fh, ensure_ascii=False)
             os.replace(os.path.join(DIALOG_DIR, "state.json.tmp"), os.path.join(DIALOG_DIR, "state.json"))
-            row = dict(turn_row, ms=int(spent * 1000),
+            row = dict(turn_row, ms=int(spent * 1000), base=BASE,
+                       decision=getattr(_decision, "info", {}),
                        time=datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"))
             with open(os.path.join(DIALOG_DIR, time.strftime("%Y-%m-%d") + ".jsonl"), "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -920,6 +1293,7 @@ def with_context(phrase, follow):
 HA_VERB = re.compile(r"^(включи|выключи|отключи|зажги|погаси|открой|закрой|запусти|останови|убавь|прибавь|"
                      r"сделай|поставь|подними|опусти|переключи)\w*")
 HA_POINT = ("его", "ее", "её", "их", "обратно", "снова", "опять", "назад", "тоже", "там", "это", "ее")
+HA_REF = ("который", "которая", "которое", "которые", "которого", "которой", "которым", "которых")
 HA_FILL = ("пожалуйста", "а", "и", "ну", "теперь", "давай")
 HA_BACK = {"включи": "выключи", "выключи": "включи", "отключи": "включи", "зажги": "погаси", "погаси": "включи",
            "открой": "закрой", "закрой": "открой", "запусти": "останови", "останови": "запусти",
@@ -932,14 +1306,24 @@ def home_off(phrase):
     return bool(words) and bool(re.match(r"^(выключи|отключи|погаси|закрой|останови)\w*", words[0]))
 
 
+def looks_home(phrase):
+    """Только такие фразы отдаём встроенному агенту HA. Остальное сразу в Google."""
+    if home_noun(phrase) or home_off(phrase):
+        return True
+    words = spoken(phrase).split()
+    return bool(words) and bool(HA_VERB.match(words[0]))
+
+
 def ha_rewrite(phrase):
     """«Включи его обратно» после «выключи свет в кабинете» -> «включи свет в кабинете»."""
     words = [w for w in spoken(phrase).split() if w not in HA_FILL]
     back = bool(words) and words[0].startswith("верн")
-    if not words or not any(w in HA_POINT for w in words) or not (back or HA_VERB.match(words[0])):
+    pointed = any(w in HA_POINT for w in words)
+    referred = any(w in HA_REF for w in words) or "что ты" in " ".join(words)
+    if not words or not (pointed or referred) or not (back or HA_VERB.match(words[0])):
         return ""
     prev = ""
-    for row in reversed(recent_turns(900)):
+    for row in recent_turns(60)[-1:]:
         asked = spoken(row["asked"])
         if row["route"] == "ha" and HA_VERB.match(asked) and not any(w in HA_POINT for w in asked.split()):
             prev = asked
@@ -955,8 +1339,19 @@ def ha_rewrite(phrase):
         words[0] = HA_BACK.get(stem, "")
         if not words[0]:
             return ""
+    if referred:
+        return words[0] + " " + target
     rest = [w for w in words[1:] if w not in HA_POINT and w not in target.split()]
     return " ".join([words[0], target] + rest)
+
+
+def room_follow(phrase, areas):
+    """«Скажите комнату», следом «кухня» — та же команда в названной комнате."""
+    turns = recent_turns(60)
+    if not turns or turns[-1].get("route") != "plan":
+        return ""
+    last = turns[-1]
+    return yse_route.continue_room(phrase, areas, last.get("asked") or "", last.get("assistant") or "")
 
 
 HA_JOIN = re.compile(r"\s*(?:,|\bа также\b|\bа потом\b|\bпотом\b|\bзатем\b|\bи\b)\s*")
@@ -1736,8 +2131,10 @@ def open_follow():
     if FOLLOW_SECONDS <= 0:
         return
     if os.environ.get("YSE_PLAY") == "http":
-        push_http("/api/follow", b"follow", "text/plain")
-        log("follow open http")
+        result = column_json("POST", "/api/follow", {}, timeout=2)
+        voice_event("follow_request", accepted=bool(isinstance(result, dict) and result.get("ok")))
+        log("follow requested http" if isinstance(result, dict) and result.get("ok")
+            else "follow request failed http")
         return
     speaker_text("touch %s/follow.go && echo %d > %s/hear.go" % (ROOT, int(time.time() * 1000), ROOT))
     log("follow open")
@@ -1819,6 +2216,9 @@ def echoes_reply(phrase):
     said = spoken(phrase)
     if len(said) < 4 or len(last) < 4:
         return False
+    if os.environ.get("YSE_PLAY") == "http" and len(said.split()) <= 2:
+        # «А завтра?» может встречаться в середине ответа. Эхо приходит с его конца.
+        return last == said or last.endswith(" " + said)
     if said in last or last in said:
         return True
     words = said.split()
@@ -1832,22 +2232,25 @@ def echoes_reply(phrase):
 
 def is_stop(phrase):
     """Короткое «стоп» / «хватит» / «замолчи», как Алиса гасит будильник и музыку."""
-    return bool(re.fullmatch(r"(стоп|хватит|замолчи|отбой)( пожалуйста)?", spoken(phrase)))
+    return bool(re.fullmatch(r"(стоп(?: стоп)*|хватит|замолчи|отбой)( пожалуйста)?", spoken(phrase)))
 
 
 def hush_now(phrase):
     """Гасит звонок сразу и останавливает музыку. True — фраза была командой стоп."""
     if not is_stop(phrase):
         return False
-    speaker_text("touch %s/alarm.stop; pid=$(cat /tmp/alarm.play 2>/dev/null); "
-                 "[ -n \"$pid\" ] && kill $pid 2>/dev/null; true" % ROOT)
+    if os.environ.get("YSE_PLAY") == "http":
+        column_json("POST", "/api/alarms", {"op": "stop"})
+    else:
+        speaker_text("touch %s/alarm.stop; pid=$(cat /tmp/alarm.play 2>/dev/null); "
+                     "[ -n \"$pid\" ] && kill $pid 2>/dev/null; true" % ROOT)
     music_post("/v1/ctrl", "stop")
     log("hush")
     return True
 
 
 def headset_phrase(phrase):
-    """«Включи блютуз» / «выключи гарнитуру». Микрофон в гарнитуру уже берётся из очищенного кольца."""
+    """«Включи блютуз» — только колонка для музыки. Микрофон остаётся у галочки «Гарнитура» на странице."""
     t = " ".join(phrase.lower().replace("ё", "е").replace(",", " ").split())
     if not re.search(r"\b(блютуз|bluetooth|гарнитур\w*)\b", t):
         return ""
@@ -1861,13 +2264,27 @@ def headset_phrase(phrase):
         want = False
     else:
         return ""
-    flag = "1" if want else "0"
+    if os.environ.get("YSE_PLAY") == "http":
+        # Макс — Android: блютуз включает страница колонки, не bluealsa.
+        got = column_json("POST", "/api/ha/voice", {"bluetooth": want}, timeout=8)
+        if not isinstance(got, dict) or bool(got.get("bluetooth")) != want:
+            log("bluetooth fail")
+            return "Гарнитуру сейчас не переключить."
+        log("bluetooth %s" % ("on" if want else "off"))
+        return "Блютуз включён." if want else "Блютуз выключен."
+    # 0 в bt.txt — не гарнитура. bt.play включает только A2DP-колонку.
+    bt_flag = "0"
+    play_flag = "1" if want else "0"
     script = (
         "prev=$(head -c 1 %s/settings/bt.txt 2>/dev/null); "
+        "pprev=$(head -c 1 %s/settings/bt.play 2>/dev/null); "
         "printf '%%s\\n' '%s' > %s/settings/bt.txt; "
+        "printf '%%s\\n' '%s' > %s/settings/bt.play; "
         "if %s/bin/bthead apply >/dev/null 2>&1; then echo ok; "
-        "else printf '%%s\\n' \"$prev\" > %s/settings/bt.txt; %s/bin/bthead apply >/dev/null 2>&1; echo fail; fi"
-        % (ROOT, flag, ROOT, ROOT, ROOT, ROOT)
+        "else printf '%%s\\n' \"$prev\" > %s/settings/bt.txt; "
+        "printf '%%s\\n' \"$pprev\" > %s/settings/bt.play; "
+        "%s/bin/bthead apply >/dev/null 2>&1; echo fail; fi"
+        % (ROOT, ROOT, bt_flag, ROOT, play_flag, ROOT, ROOT, ROOT, ROOT, ROOT)
     )
     try:
         proc = subprocess.run(SPEAKER + [script], timeout=20, check=False, capture_output=True)
@@ -1878,7 +2295,7 @@ def headset_phrase(phrase):
         log("bluetooth fail")
         return "Гарнитуру сейчас не переключить."
     log("bluetooth %s" % ("on" if want else "off"))
-    return "Гарнитура включена." if want else "Гарнитура выключена."
+    return "Блютуз включён." if want else "Блютуз выключен."
 
 
 def panel_command(phrase):
@@ -1892,9 +2309,10 @@ def panel_command(phrase):
 
 
 SELF_NAME = os.environ.get("YSE_NAME", "") or "Колонка"
-MESSAGE_VERB = re.compile(r"^(передай|передайте|скажи|скажите|сообщи|сообщите|объяви|объявите|крикни)\s+(.+)$")
-MESSAGE_FILL = ("в", "во", "на", "для", "колонке", "колонку", "колонка", "комнату", "комнате", "по", "через")
-MESSAGE_ALL = ("всем", "везде", "все", "всех", "всему", "дому", "колонкам", "колонки", "комнаты", "комнатам")
+MESSAGE_VERB = re.compile(r"^(передай|передайте|скажи|скажите|сообщи|сообщите|сообщение|объяви|объявите|крикни)\s+(.+)$")
+MESSAGE_FILL = ("в", "во", "на", "для", "колонке", "колонку", "колонка", "комнату", "комнате",
+                "по", "через", "сообщение", "сообщения")
+MESSAGE_ALL = ("всем", "везде", "все", "всех", "всему")
 
 
 def peers():
@@ -1929,17 +2347,36 @@ def _stem_hit(word, key):
     return same >= 3 and same >= min(len(key) - 1, 4)
 
 
+def named_message(phrase):
+    """«Катя, давай в standoff» — имя другой колонки без глагола «передай». Вопрос и команда дома не сообщение."""
+    words = phrase.split()
+    if not words or words[0] in yse_route.QUESTION or yse_route.command_verb(phrase):
+        return [], ""
+    hits = []
+    for peer in peers():
+        keys = yse_route.tokens((peer.get("name") or "") + " " + (peer.get("area") or ""))
+        if any(yse_route.same(words[0], key) for key in keys):
+            hits.append(peer)
+    if len(hits) != 1:
+        return [], ""
+    rest = " ".join(words[1:]).strip()
+    if not rest:
+        return [], ""
+    return hits, rest
+
+
 def message_parse(phrase):
     """«передай в спальню, что ужин готов» → ([колонки], текст). ([], "") — фраза не про сообщение."""
     t = " ".join(phrase.lower().replace("ё", "е").replace(",", " ").replace(":", " ").split())
     m = MESSAGE_VERB.match(t)
     if not m:
-        return [], ""
+        return named_message(t)
     words = m.group(2).split()
     all_peers = peers()
     targets = []
     i = 0
-    while i < len(words) and (words[i] in MESSAGE_FILL or words[i] in MESSAGE_ALL):
+    while i < len(words) and (words[i] in MESSAGE_FILL or words[i] in MESSAGE_ALL
+                              or (targets and words[i] in ("дому", "колонкам", "колонки", "комнаты", "комнатам"))):
         if words[i] in MESSAGE_ALL:
             targets = list(all_peers)
         i += 1
@@ -1949,6 +2386,14 @@ def message_parse(phrase):
                    if any(_stem_hit(words[i], k) for k in (p["name"] + " " + p["area"]).lower().replace("ё", "е").split())]
             if not hit:
                 break
+            if len(hit) > 1:
+                if i + 1 >= len(words):
+                    return [], ""
+                hit = [p for p in hit if any(yse_route.same(words[i + 1], key)
+                                             for key in yse_route.tokens(p["name"] + " " + p["area"]))]
+                if len(hit) != 1:
+                    return [], ""
+                i += 1
             for p in hit:
                 if p not in targets:
                     targets.append(p)
@@ -1970,7 +2415,7 @@ def message_send(targets, text):
         req = urllib.request.Request("http://127.0.0.1:%d/v1/say" % p["port"], data=body,
                                      headers={"Content-Type": "application/json"})
         try:
-            ok = json.loads(urllib.request.urlopen(req, timeout=5).read().decode("utf-8")).get("ok")
+            ok = json.loads(urllib.request.urlopen(req, timeout=90).read().decode("utf-8")).get("ok")
         except (OSError, ValueError, urllib.error.URLError):
             ok = False
         log("message to %s %s" % (p["id"], "ok" if ok else "fail"))
@@ -1982,14 +2427,14 @@ def message_send(targets, text):
 def message_command(phrase):
     targets, text = message_parse(phrase)
     if not targets:
-        return ""
+        return "Уточните, на какую колонку передать сообщение."
     if not text:
         return "Скажите целиком: передай в спальню, что ужин готов."
     failed = message_send(targets, text)
     if not failed:
         return "Передал."
     if len(failed) == len(targets):
-        return "Не получилось, колонка %s не отвечает." % ", ".join(failed)
+        return "Не получилось."
     return "Передал, кроме колонки %s." % ", ".join(failed)
 
 
@@ -2005,32 +2450,350 @@ def message_chime():
 
 
 def message_say(text, sender):
-    """Сообщение вслух: сигнал, потом «<откуда> передаёт: …», без отправителя — только текст.
-    Сразу из обработчика не ждётся."""
+    """Сигнал, потом «<откуда> передаёт: …». True только когда фраза доиграла."""
     text = " ".join(str(text).split())[:300]
     sender = " ".join(str(sender).split())[:40]
     if not text:
         return False
     said = "%s передаёт: %s" % (sender, text) if sender else text
-
-    def work():
-        with talk_lock:
+    if not talk_lock.acquire(timeout=40):
+        log("message busy %s" % (sender or "-"))
+        return False
+    ok = False
+    try:
+        with turn_lock:
+            turn["busy"] = True
+            turn["cut"] = False
+        try:
+            play_raw([message_chime()], 2)
+            ok = bool(speak(said, person_token() or DEMO_TOKEN))
+        except Exception as exc:
+            log("message play %s" % type(exc).__name__)
+            ok = False
+        finally:
             with turn_lock:
-                turn["busy"] = True
-                turn["cut"] = False
-            try:
-                play_raw([message_chime()], 2)
-                ok = speak(said, person_token() or DEMO_TOKEN)
-            finally:
-                with turn_lock:
-                    turn["busy"] = False
-        log("message from %s %s" % (sender or "-", "ok" if ok else "fail"))
+                turn["busy"] = False
+    finally:
+        talk_lock.release()
+    log("message from %s %s" % (sender or "-", "ok" if ok else "fail"))
+    return ok
 
-    threading.Thread(target=work, daemon=True).start()
+
+_HOUSE_LOCK = threading.Lock()
+_HOUSE = {"key": None, "until": 0, "snapshot": ([], [], False), "status": {"ready": False}}
+
+
+def ha_bearer():
+    value = os.environ.get("YSE_HA_BEARER", "").strip()
+    if value:
+        return value
+    try:
+        with open("/storage/yse/ha.bearer", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+async def _read_house(url, token):
+    """Один сеанс HA, без правок реестров. Из больших ответов оставляем только голосовые данные."""
+    address = "ws" + url[4:] + "/api/websocket"
+    async with websockets.connect(address, max_size=64 << 20, open_timeout=3, close_timeout=1) as ws:
+        if json.loads(await ws.recv()).get("type") != "auth_required":
+            raise ValueError("unexpected greeting")
+        await ws.send(json.dumps({"type": "auth", "access_token": token}))
+        if json.loads(await ws.recv()).get("type") != "auth_ok":
+            raise PermissionError("HA authentication")
+        seq = 0
+
+        async def read(operation, optional=False, **params):
+            nonlocal seq
+            seq += 1
+            await ws.send(json.dumps(dict(params, id=seq, type=operation)))
+            reply = json.loads(await ws.recv())
+            if reply.get("id") != seq or reply.get("type") != "result":
+                raise ValueError(operation)
+            if not reply.get("success"):
+                code = (reply.get("error") or {}).get("code")
+                if optional and code in ("unknown_command", "not_supported"):
+                    return None
+                if code == "unauthorized":
+                    raise PermissionError(operation)
+                raise ValueError(operation)
+            return reply["result"]
+
+        rooms = await read("config/area_registry/list")
+        devices = await read("config/device_registry/list")
+        registry = await read("config/entity_registry/list")
+        services = await read("get_services")
+        exposure = await read("homeassistant/expose_entity/list", optional=True)
+        states = await read("get_states")
+        entries = {e["entity_id"]: e for e in registry}
+        # В новых версиях HA list не содержит aliases. Забираем детали пакетами, не по запросу на объект.
+        ids = [eid for eid, e in entries.items() if "aliases" not in e and not e.get("disabled_by")
+               and yse_route.service_pair(eid.partition(".")[0], services)]
+        for offset in range(0, len(ids), 300):
+            extra = await read("config/entity_registry/get_entries", optional=True,
+                               entity_ids=ids[offset:offset + 300])
+            if extra is None:
+                break
+            for eid, detail in extra.items():
+                if detail and eid in entries:
+                    entries[eid]["aliases"] = detail.get("aliases")
+        return yse_route.build_catalog(rooms, devices, entries, states, services,
+                                       (exposure or {}).get("exposed_entities"))
+
+
+def house_catalog():
+    """Один согласованный снимок на процесс. Другой URL/токен никогда не получает старый дом."""
+    with _HOUSE_LOCK:
+        key = ha_url(), ha_bearer()
+        if key == _HOUSE["key"] and time.monotonic() < _HOUSE["until"]:
+            return _HOUSE["snapshot"]
+        snapshot = ([], [], False)
+        status = {"ready": False, "reason": "not_configured"}
+        if all(key):
+            try:
+                entities, areas = asyncio.run(asyncio.wait_for(_read_house(*key), timeout=8))
+                room = areas.assigned(SELF_NAME, os.environ.get("YSE_AREA", ""))
+                snapshot = entities, areas, bool(areas)
+                status = {"ready": bool(areas), "areas": len(areas), "entities": len(entities),
+                          "area_aliases": sum(map(len, areas.aliases.values())),
+                          "entity_aliases": sum(len(e["aliases"]) for e in entities),
+                          "assigned": bool(room), "updated": int(time.time())}
+            except (OSError, ValueError, KeyError, TypeError, WebSocketException) as exc:
+                status["reason"] = type(exc).__name__
+        ttl = 120 if snapshot[2] else (60 if status.get("reason") == "PermissionError" else 10)
+        _HOUSE.update(key=key, until=time.monotonic() + ttl, snapshot=snapshot, status=status)
+        log("catalog %s" % json.dumps(status))
+        return snapshot
+
+
+def ha_service(domain, service, entity_id, field=None, value=None):
+    token = ha_bearer()
+    url = ha_url()
+    if not token or not url or not service or (url, token) != _HOUSE["key"]:
+        return False
+    payload = {"entity_id": entity_id}
+    if field:
+        if ((domain, service, field) not in {("light", "turn_on", "brightness_pct"),
+                                            ("cover", "set_cover_position", "position")}
+                or type(value) is not int or not 0 <= value <= 100):
+            return False
+        payload[field] = value
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        "%s/api/services/%s/%s" % (url, domain, service), data=body, method="POST",
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=8).read()
+        return True
+    except (OSError, urllib.error.URLError) as exc:
+        log("service %s %s" % (entity_id, type(exc).__name__))
+        return False
+
+
+def _music_url(base):
+    if not base:
+        return None
+    return "http://127.0.0.1:%d" % int(base)
+
+
+def music_follow(phrase, person):
+    """Только ответ на явное уточнение этой же колонки, не произвольная следующая реплика."""
+    rows = recent_turns(25)
+    pending = rows[-1].get("music_pending") if rows else None
+    if not pending:
+        return None
+    t = yse_route.norm(phrase)
+    if (not t or t in ("да", "нет", "отмена", "не надо", "плейлист") or len(t.split()) > 8
+            or yse_route.is_transport(t) or yse_route.leading_verb(t) or yse_route.command_verb(t) or home_noun(t)
+            or climate_kind(t) or (yse_route.intent(t) == "media" and not t.startswith("плейлист "))
+            or yse_route.intent(t) in ("question", "deny", "message", "call")):
+        return None
+    if pending["slot"] == "profile":
+        name = t.removeprefix("это ").removeprefix("я ")
+        if name not in {yse_route.norm(n) for n in voice_profiles()}:
+            return None
+        return pending["text"], name, pending["base"]
+    if yse_route.is_mark(t) and t != "мне нравится":
+        return None
+    if t.startswith("плейлист "):
+        t = t[len("плейлист "):]
+    return "включи плейлист " + t, person[0] if person else "", pending["base"]
+
+
+def run_plan(phrase, person, started):
+    """Решение целиком до первого действия. Неясная команда не уходит в поиск треков."""
+    role = yse_route.intent(phrase)
+    if role == "question" and not climate_kind(phrase):
+        return False
+    follow = music_follow(phrase, person)
+    if not follow and (yse_route.is_transport(phrase) or yse_route.is_mark(phrase)):
+        return False
+    entities, areas, ok = house_catalog()
+    rooms = areas if isinstance(areas, yse_route.Rooms) else yse_route.Rooms(areas)
+    speaker_area = rooms.assigned(SELF_NAME, os.environ.get("YSE_AREA", ""))
+    peer_rows = [{"area": rooms.assigned(item["name"], item.get("area") or ""), "base": item["port"] - 2}
+                 for item in peers()]
+    asked = phrase
+    if follow:
+        asked = follow[0]
+    elif role != "media":
+        asked = room_follow(phrase, areas) or ha_rewrite(phrase) or phrase
+    if re.search(r"\b(?:яркость|положение|открой|закрой|задвинь|прикрой)\b", asked.lower()):
+        asked = words_to_digits(yse_route.norm(asked))
+    implicit_home = (asked == phrase and role == "dialog" and not HA_VERB.match(spoken(phrase))
+                     and (home_noun(phrase) or yse_route.named_light(phrase, entities)))
+    if implicit_home and len(yse_route.tokens(phrase)) <= 6:
+        # Эллиптическая команда допустима лишь при полном совпадении с каталогом.
+        candidate = "включи " + phrase
+        implicit = yse_route.resolve_home(candidate, entities, areas, speaker_area)
+        if (implicit["op"] == "home" and all(e["domain"] == "light" for e in implicit["entities"])
+                and "не" not in yse_route.tokens(phrase)):
+            asked = candidate
+    if follow:
+        actions = [{"op": "music", "text": asked, "base": follow[2], "reason": "music_follow"}]
+    else:
+        actions = yse_route.plan(asked, entities, areas, speaker_area, peer_rows, music_topic())
+    if not ok and (role == "command" or implicit_home) and not any(a["op"] == "stop" for a in actions or []):
+        actions = [{"op": "say", "reason": "catalog_unavailable", "speech": "Каталог дома пока недоступен."}]
+    elif not actions and implicit_home:
+        actions = [{"op": "say", "reason": "missing_action", "speech": "Скажите, что сделать и в какой комнате."}]
+    if not actions:
+        return False
+    for action in actions:
+        if action["op"] == "artist" and (not ok or home_noun(asked) or
+                any(yse_route.item_has(w, row) for w in yse_route.content(asked) for row in entities)):
+            actions = [{"op": "say", "reason": "no_device", "speech": "Уточните устройство и комнату."}]
+            break
+    _decision.info = dict(getattr(_decision, "info", {}), catalog=ok, context=asked != phrase, area=speaker_area,
+                          steps=[{"op": a["op"], "reason": a.get("reason", a["op"]),
+                                  "target": a.get("base") or BASE, "value": a.get("value"),
+                                  "entities": [e["id"] for e in a.get("entities", [])]} for a in actions])
+    speeches = []
+    route = "plan"
+    for action in actions:
+        op = action.get("op")
+        route = {"home": "ha", "music": "music", "stop": "music", "weather": "weather", "temp": "climate"}.get(op, route)
+        if op == "say":
+            speeches.append(action.get("speech") or "")
+        elif op == "home":
+            failed = []
+            for item in action.get("entities") or []:
+                field = action.get("field")
+                if field:
+                    done = ha_service(item["domain"], item["services"][field], item["id"], field, action["value"])
+                else:
+                    done = ha_service(item["domain"], yse_route.action_service(item, action["on"]), item["id"])
+                if not done:
+                    failed.append(item.get("name") or item["id"])
+            if failed:
+                speeches.append("Не ответили: %s." % ", ".join(failed))
+            else:
+                speeches.append(action.get("speech") or "")
+        elif op == "stop":
+            music_post("/v1/ctrl", "stop", url=_music_url(action.get("base")))
+        elif op in ("music", "artist"):
+            url = _music_url(action.get("base"))
+            kind = ("artist", asked) if op == "artist" else music_kind(action.get("text") or "")
+            if kind[0] == "ask_playlist":
+                said = "Какой плейлист включить?"
+                _decision.info["music_pending"] = {"slot": "playlist", "base": action.get("base")}
+            elif kind[0] in ("list", "mine", "play", "artist"):
+                voice = (follow[1], 0) if follow and follow[1] else person
+                said = music_answer(*kind, voice, url=url)
+                if _decision.info.get("music", {}).get("error") == "voice_required":
+                    _decision.info["music_pending"] = {"slot": "profile", "base": action.get("base"), "text": kind[1]}
+                route = "plan" if said and op == "artist" else "music"
+            else:
+                said = "Какую музыку включить?"
+            if said:
+                speeches.append(said)
+        elif op == "temp":
+            try:
+                speeches.append(climate_answer(action.get("text") or phrase, "temp"))
+            except (TypeError, ValueError, KeyError) as exc:
+                log("climate fail %s" % type(exc).__name__)
+                speeches.append("Не получилось узнать температуру.")
+        elif op == "weather":
+            try:
+                speeches.append(climate_answer(action.get("text") or phrase, "weather"))
+            except (TypeError, ValueError, KeyError) as exc:
+                log("climate fail %s" % type(exc).__name__)
+                speeches.append("Нет данных о погоде.")
+    text = " ".join(part for part in speeches if part).strip()
+    log("route plan %s" % route)
+    if text:
+        speak(text, person_token() or DEMO_TOKEN)
+    remember(phrase, asked, text, route, person, time.time() - started)
     return True
 
 
+def claim_keep(phrase, rms, captured=None):
+    """Несколько колонок слышат одну фразу: говорит та, у которой она громче."""
+    folder = os.environ.get("YSE_CLAIMS", "/storage/yse/run/claims")
+    now = time.time()
+    mine = {"base": BASE, "rms": float(rms or 0), "text": phrase, "t": captured or now}
+    try:
+        import fcntl
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "%d-%d.json" % (BASE, time.time_ns()))
+        with open(os.path.join(folder, "claims.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(mine, fh, ensure_ascii=False)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            time.sleep(0.4)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            others = []
+            for name in os.listdir(folder):
+                if not name.endswith(".json"):
+                    continue
+                full = os.path.join(folder, name)
+                try:
+                    if now - os.path.getmtime(full) > 20:
+                        os.remove(full)
+                        continue
+                    with open(full, encoding="utf-8") as fh:
+                        row = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(row, dict):
+                    others.append(row)
+            won = yse_route.claim_wins(mine, others)
+            if won:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(dict(mine, won=True), fh, ensure_ascii=False)
+            else:
+                os.remove(path)
+        log("claim base=%s won=%d capture=%.3f lag=%.2f rms=%.0f" %
+            (BASE, won, mine["t"], now - mine["t"], mine["rms"]))
+        return won
+    except (ImportError, OSError) as exc:
+        log("claim %s" % type(exc).__name__)
+        return yse_route.intent(phrase) == "question" or is_stop(phrase)
+
+
 def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
+    role = yse_route.intent(phrase)
+    _decision.info = {"intent": role, "provider": nn, "follow": follow}
+    if role in ("deny", "call", "message"):
+        started = time.time()
+        if role == "deny":
+            text = "Хорошо, ничего не меняю."
+        elif role == "call":
+            text = "Звонки пока недоступны. Могу передать голосовое сообщение."
+        else:
+            text = message_command(phrase)
+        ok = speak(text, person_token() or DEMO_TOKEN)
+        remember(phrase, phrase, text, role, person, time.time() - started)
+        return ok
+    turn["phrase"] = phrase if climate_kind(phrase) == "weather" else ""
+    if turn["phrase"]:
+        _WX["phrase"] = phrase
+        _WX["ready"] = False
+        _WX["facts"] = None
+        threading.Thread(target=weather_prefetch, args=(phrase,), daemon=True).start()
     started = time.time()
     asked = phrase
     tokens = []
@@ -2043,48 +2806,82 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
     used = tokens[0]
     route = ""
     climate = climate_kind(phrase)
-    hushed = hush_now(phrase)
-    voice_said = voice_dialog(phrase, emb, person, follow) or panel_command(phrase)
-    alarm_said = "" if voice_said or hushed else (timer_command(phrase) or alarm_command(phrase))
-    if voice_said:
+    life = None
+    informational = role == "question" and bool(re.search(
+        r"\b(?:включ|выключ|постав|запус|отключ|переда|удал|отмен|откр|закр|игра)[а-яё]*\b", phrase.lower()))
+    try:
+        if not informational:
+            life = yse_life.command(phrase)
+    except Exception as exc:
+        log("life %s" % type(exc).__name__)
+        life = None
+    hushed = False if life is not None else hush_now(phrase)
+    voice_said = "" if informational or hushed or life is not None else (voice_dialog(phrase, emb, person, follow) or panel_command(phrase))
+    alarm_said = "" if informational or voice_said or hushed or life is not None else (timer_command(phrase) or alarm_command(phrase))
+    if life is not None:
+        route = "life"
+        text = life
+    elif voice_said:
         route = "voice-id"
         text = voice_said
     elif hushed:
-        route = "stop"
-        text = "Хорошо."
+        turn["cut"] = True
+        remember(phrase, phrase, "", "stop", person, time.time() - started)
+        return True
     elif alarm_said:
         route = "alarm"
         text = alarm_said
-    elif message_parse(phrase)[0]:
+    elif role != "question" and message_parse(phrase)[0]:
         route = "message"
         text = message_command(phrase)
     elif is_clock_question(phrase):
         route = "clock"
         text = clock_sentence(speaker_clock())
-    elif climate:
+    elif climate == "temp" and yse_route.room_temperature(phrase, []):
         route = "climate"
         try:
             text = climate_answer(phrase, climate)
         except (TypeError, ValueError, KeyError) as exc:
             log("climate fail %s" % type(exc).__name__)
-            text = "Не получилось узнать погоду."
-    elif volume_command(phrase):
+            text = "Не получилось узнать температуру."
+    elif not informational and volume_command(phrase):
         text = volume_answer(phrase)
         if not text:
             log("route volume")
             remember(phrase, phrase, "", "volume", person, time.time() - started)
             return True
         route = "volume"
-    elif (headset_text := headset_phrase(phrase)):
+    elif not informational and (headset_text := headset_phrase(phrase)):
         route = "bluetooth"
         text = headset_text
-    elif music_kind(phrase)[0] in ("list", "who", "like", "dislike", "mine"):
+    elif music_now_ask(phrase):
+        route = "music"
+        text = music_now_text()
+    elif run_plan(phrase, person, started):
+        return True
+    elif role != "question" and music_kind(phrase)[0] in ("like", "dislike"):
         text = music_answer(*music_kind(phrase), person)
         if not text:
             log("route music")
             remember(phrase, phrase, "", "music", person, time.time() - started)
             return True
         route = "music"
+    elif role != "question" and (held := music_hold(phrase)):
+        music_post("/v1/ctrl", held)
+        log("route music")
+        turn["cut"] = True
+        remember(phrase, phrase, "", "music", person, time.time() - started)
+        return True
+    elif role != "question" and (move := music_move(phrase)) and music_is_on():
+        # В окне продолжения песню не переключаем: она сама звучит как «дальше».
+        if follow:
+            log("music bleed")
+        else:
+            music_post("/v1/ctrl", move)
+            log("route music")
+        turn["cut"] = True
+        remember(phrase, phrase, "", "music", person, time.time() - started)
+        return True
     elif needs_web(phrase):
         # Новости и свежие факты не отдаём помощнику дома: он принимает их за команду.
         route = "web"
@@ -2095,21 +2892,29 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
             text = "Home Assistant не отвечает."
         elif not text:
             text = "Готово." if matched else "Home Assistant не понял."
-    else:
+    elif role != "question" and climate != "weather" and looks_home(phrase):
+        ha_t0 = time.time()
         matched, said, asked = ha_home(phrase)
+        log("ha home %.1fs %s" % (time.time() - ha_t0, "yes" if matched else "no"))
         if matched is None:
             route = "ha"
             text = "Дом не ответил."
         elif matched:
             route = "ha"
             text = said or "Готово."
-        elif music_kind(phrase)[0] == "play" and not music_answer(*music_kind(phrase), person):
-            log("route music")
-            remember(phrase, phrase, "", "music", person, time.time() - started)
-            return True
         elif home_off(phrase):
             route = "ha"
             text = "Такого устройства нет."
+        elif home_noun(phrase):
+            route = "ha"
+            text = "Скажите включить или выключить."
+        else:
+            route = "ha"
+            text = "Скажите, что выключить." if home_off(phrase) else "Скажите, что включить."
+    if not text and nn == "google" and route != "web" and stray_phrase(phrase):
+        log("stray")
+        remember(phrase, asked, "", "stray", person, time.time() - started)
+        return False
     if not text and nn == "google" and route != "web":
         outcome = speak_google(phrase, person, used)
         if outcome[0] == "pending":
@@ -2119,6 +2924,7 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
             text, ok = outcome[1], outcome[2]
             route = "google"
             log("route %s%s" % (route, (" person %s %.2f" % person) if person else ""))
+            maybe_weather_face(text, 6)
             remember(phrase, asked, text, route, person, time.time() - started)
             return ok
     if not text and nn == "openai" and route != "web":
@@ -2134,6 +2940,7 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
             text, ok = outcome[1], outcome[2]
             route = "llm"
             log("route %s%s" % (route, (" person %s %.2f" % person) if person else ""))
+            maybe_weather_face(text, 6)
             remember(phrase, asked, text, route, person, time.time() - started)
             return ok
     if not text and route == "web":
@@ -2162,13 +2969,55 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
         text = news_headlines()
         if text:
             route = "news"
+    if not text and turn.get("phrase"):
+        facts = weather_ready(phrase)
+        said = weather_sentence(facts, weather_place(phrase)) if facts else ""
+        if said:
+            text = said
+            route = "weather"
     if not text:
         log("ask empty")
         return False
     log("route %s%s" % (route, (" person %s %.2f" % person) if person else ""))
+    maybe_weather_face(text, 25)
     ok = speak(text, used)
+    maybe_weather_face(text, 6)
     remember(phrase, asked, text, route, person, time.time() - started)
     return ok
+
+
+_own_voices = {"at": 0.0, "list": []}
+
+
+def own_voices():
+    """Голоса, реально загруженные в yse-voice (кэш 60 с). Пусто — если сервер молчит."""
+    now = time.time()
+    if now - _own_voices["at"] < 60 and _own_voices["list"]:
+        return _own_voices["list"]
+    try:
+        with urllib.request.urlopen(OWN_VOICE_URL + "/v1/voices", timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        voices = [str(v) for v in (data.get("voices") or []) if v]
+    except (OSError, ValueError):
+        voices = []
+    if voices:
+        _own_voices.update(at=now, list=voices)
+    return voices
+
+
+def own_voice_pick(voice):
+    """Если выбранного own-голоса нет на сервере (опечатка/модель не установлена) —
+    берём доступный (приоритет jarvis, затем vihrov), чтобы озвучка не падала молча.
+    Если список недоступен — возвращаем как есть (поведение не меняем)."""
+    voices = own_voices()
+    if not voices or voice in voices:
+        return voice
+    for pref in ("jarvis", "vihrov"):
+        if pref in voices:
+            log("own voice '%s' нет на сервере, беру '%s'" % (voice, pref))
+            return pref
+    log("own voice '%s' нет на сервере, беру '%s'" % (voice, voices[0]))
+    return voices[0]
 
 
 def own_voice_chunks(text, voice, timeout=15):
@@ -2193,6 +3042,7 @@ def own_voice_chunks(text, voice, timeout=15):
 
 
 def speak_own(text, voice):
+    voice = own_voice_pick(voice)
     http_room = os.environ.get("YSE_PLAY") == "http"
     timeout = 40 if http_room else 15
     tries = 2 if http_room else 1
@@ -2223,6 +3073,35 @@ def speak_own(text, voice):
     return None
 
 
+def speak_yandex_chunks(text, used):
+    """Голос Яндекса с первого ogg-куска. Пустой генератор — повтор демо-голосом."""
+    voice = voice_name()
+    tries = ((used or DEMO_TOKEN, voice), (DEMO_TOKEN, "shitova"))
+    for token, name in tries:
+        if turn["cut"]:
+            return False
+        got = {"n": 0}
+
+        def chunks(token=token, name=name):
+            for pcm in ogg_to_pcm_chunks(tts_ogg_pieces(token, text, name)):
+                got["n"] += 1
+                yield pcm
+
+        try:
+            rc = play_raw(chunks(), 2)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log("play fail %s" % type(exc).__name__)
+            continue
+        if turn["cut"]:
+            log("spoke cut")
+            return False
+        if got["n"]:
+            log("spoke %s" % ("ok" if rc == 0 else rc))
+            return rc == 0
+        log("speak empty %s" % name)
+    return False
+
+
 def speak(text, used=""):
     if turn["cut"]:
         return False
@@ -2231,30 +3110,7 @@ def speak(text, used=""):
         done = speak_own(text, saved[4:])
         if done is not None:
             return done
-    voice = voice_name()
-    ogg = b""
-    try:
-        ogg = asyncio.run(tts_ogg(used or DEMO_TOKEN, text, voice))
-        if not ogg:
-            ogg = asyncio.run(tts_ogg(DEMO_TOKEN, text, "shitova"))
-    except Exception as exc:
-        log("speak fail %s" % type(exc).__name__)
-        return False
-    if not ogg:
-        log("speak empty")
-        return False
-    if turn["cut"]:
-        return False
-    try:
-        rc = play_ogg(ogg)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        log("play fail %s" % type(exc).__name__)
-        return False
-    if turn["cut"]:
-        log("spoke cut")
-        return False
-    log("spoke %s" % ("ok" if rc == 0 else rc))
-    return rc == 0
+    return speak_yandex_chunks(text, used)
 
 
 def span_words(seconds):
@@ -2454,6 +3310,8 @@ def recognize(pcm):
     except OSError:
         pass
     for name in dict.fromkeys((engine, "vosk-small")):
+        if name == "vosk-small" and not os.path.isfile(os.path.join(HEAR_MODEL, "am", "final.mdl")):
+            continue
         started = time.time()
         try:
             text = clean_text(STT[name](pcm), settings.get("wake.txt"))
@@ -2565,7 +3423,16 @@ def llm_prepare(phrase, person, stream, endpoint="", mode="openai"):
         )
     system += address_clause(person)
     history = []
-    for row in recent_turns()[-8:]:
+    turns = recent_turns()[-8:]
+    if mode == "google":
+        turns = []
+        for row in reversed(recent_turns(GLUE_IDLE)[-4:]):
+            if (row.get("route") not in ("google", "news") or not row.get("assistant")
+                    or row.get("person", "") != (person[0] if person else "")
+                    or time.time() - row.get("t", 0) > GLUE_IDLE):
+                break
+            turns.insert(0, row)
+    for row in turns:
         history += [{"role": "user", "content": row["user"]}, {"role": "assistant", "content": row["assistant"]}]
     messages = [{"role": "system", "content": system}] + history + [{"role": "user", "content": phrase}]
     payload = {
@@ -2575,6 +3442,8 @@ def llm_prepare(phrase, person, stream, endpoint="", mode="openai"):
     if stream:
         payload["stream"] = True
     headers = {"Content-Type": "application/json"}
+    if mode == "google":
+        headers["X-Yse-Base"] = str(BASE)
     if key:
         headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers)
@@ -2771,6 +3640,50 @@ def _take(bucket):
             continue
 
 
+def ogg_to_pcm_chunks(pieces):
+    """Ogg с сокета сразу в ffmpeg, PCM наружу не дожидаясь конца файла."""
+    env = os.environ.copy()
+    if os.path.exists(LIBVA):
+        env["LD_PRELOAD"] = LIBVA
+    proc = subprocess.Popen(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
+         "-i", "pipe:0", "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+    )
+
+    def feed():
+        try:
+            for piece in pieces:
+                if turn["cut"]:
+                    break
+                proc.stdin.write(piece)
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=feed, daemon=True).start()
+    try:
+        while True:
+            if turn["cut"]:
+                break
+            chunk = proc.stdout.read(19200)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def ogg_to_pcm(ogg):
     env = os.environ.copy()
     if os.path.exists(LIBVA):
@@ -2783,19 +3696,25 @@ def ogg_to_pcm(ogg):
     return proc.stdout
 
 
-def yandex_pcm(text, used):
+def yandex_pcm_chunks(text, used):
     voice = voice_name()
-    try:
-        ogg = asyncio.run(tts_ogg(used or DEMO_TOKEN, text, voice))
-        if not ogg:
-            ogg = asyncio.run(tts_ogg(DEMO_TOKEN, text, "shitova"))
-    except Exception as exc:
-        log("speak fail %s" % type(exc).__name__)
-        return b""
-    if not ogg:
-        log("speak empty")
-        return b""
-    return ogg_to_pcm(ogg)
+    for token, name in ((used or DEMO_TOKEN, voice), (DEMO_TOKEN, "shitova")):
+        got = {"n": 0}
+
+        def chunks(token=token, name=name):
+            try:
+                src = tts_ogg_pieces(token, text, name)
+            except (OSError, ValueError) as exc:
+                log("speak fail %s" % type(exc).__name__)
+                return
+            for pcm in ogg_to_pcm_chunks(src):
+                got["n"] += 1
+                yield pcm
+
+        yield from chunks()
+        if got["n"] or turn["cut"]:
+            return
+        log("speak empty %s" % name)
 
 
 def _play_queued(produce, channels, stop=None):
@@ -2836,11 +3755,13 @@ def speak_yandex_sentences(parts, used, stop=None):
                 part = " ".join(part.split())
                 if not part:
                     continue
-                pcm = yandex_pcm(part, used)
-                if not pcm:
+                n = 0
+                for pcm in yandex_pcm_chunks(part, used):
+                    n += 1
+                    if not _offer(bucket, pcm):
+                        return
+                if not n:
                     _offer(bucket, OSError("empty"))
-                    return
-                if not _offer(bucket, pcm):
                     return
         except (OSError, ValueError) as exc:
             log("speak fail %s" % type(exc).__name__)
@@ -2898,6 +3819,7 @@ def _chain(first, rest):
 
 def speak_sentences(first, rest, used, stop=None):
     """Первая фраза уже готова, остальные приходят, пока она звучит."""
+    maybe_weather_face(first, 25)
     saved = speaker_settings().get("voice.txt") or ""
     if saved.startswith("own:"):
         voice = saved[4:]
@@ -2944,6 +3866,45 @@ def speak_llm(phrase, person, used):
     return speak_llm_request(req, turns, used, 40)
 
 
+def drop_chrome(text):
+    """Убирает кнопки страницы, если нейросеть отдала их вместо ответа."""
+    parts = []
+    button = re.compile(r"перейти к (?:предыдущему|следующему) запросу", re.I)
+    for raw in re.split(r"(?<=[.!?…])\s+", text or ""):
+        line = " ".join(button.sub(" ", raw).split()).strip(" .…!?\"'«»:")
+        line = re.sub(r"^выполняю поиск\s*", "", line, flags=re.I).strip()
+        if not line:
+            continue
+        low = line.lower().replace("ё", "е")
+        if low in ("показать все", "показать ещё", "показать еще", "режим ии", "ещё", "еще",
+                   "колонка", "вопрос", "ответ", "выполняю поиск"):
+            continue
+        line = re.sub(r"\[(?:Начало|Конец) выделения\]", " ", line, flags=re.I)
+        line = re.sub(r"https?://\S+|www\.\S+", " ", line, flags=re.I)
+        line = " ".join(line.split())
+        if not line:
+            continue
+        parts.append(line)
+    return " ".join(parts)
+
+
+def answer_left(text, phrase):
+    """Что останется от ответа, если убрать эхо вопроса и подписи страницы."""
+    low = " ".join((text or "").lower().replace("ё", "е").split())
+    asked = " ".join((phrase or "").lower().replace("ё", "е").split())
+    for mark in ("колонка", "вопрос", "ответ", asked):
+        if mark:
+            low = low.replace(mark, " ")
+    return " ".join(low.split())
+
+
+_SPEAK_FAIL = (
+    "google ничего не ответил",
+    "google не успел ответить",
+    "повторите вопрос",
+)
+
+
 def speak_llm_request(req, turns, used, timeout):
     started = time.time()
     try:
@@ -2970,6 +3931,41 @@ def speak_llm_request(req, turns, used, timeout):
             gen.close()
             text = box["text"]
         else:
+            plain = " ".join(first.split())
+            kept = drop_chrome(first)
+            low = " ".join(kept.lower().replace("ё", "е").split()).strip(" .…!?")
+            if (not low) or low in _SPEAK_FAIL or kept != plain:
+                bits = []
+                try:
+                    if low and low not in _SPEAK_FAIL:
+                        bits.append(kept)
+                    for part in gen:
+                        part_kept = drop_chrome(part)
+                        part_low = " ".join(part_kept.lower().replace("ё", "е").split()).strip(" .…!?")
+                        if part_low and part_low not in _SPEAK_FAIL:
+                            bits.append(part_kept)
+                finally:
+                    try:
+                        gen.close()
+                    except ValueError:
+                        pass
+                    try:
+                        resp.close()
+                    except OSError:
+                        pass
+                body = " ".join(bits).strip()
+                if body and len(answer_left(body, turn.get("phrase") or "")) < 8:
+                    body = ""
+                if not body and turn.get("phrase"):
+                    facts = weather_ready(turn["phrase"])
+                    body = weather_sentence(facts, weather_place(turn["phrase"])) if facts else ""
+                    if body:
+                        log("weather instead of junk")
+                if not body:
+                    return ("empty",)
+                maybe_weather_face(body, 25)
+                ok = speak(body, used)
+                return ("done", body, ok)
             try:
                 ok = speak_sentences(first, gen, used, resp.close)
             except Exception:
@@ -3151,13 +4147,326 @@ CONDITIONS = {
 }
 
 
-def climate_kind(phrase):
+_WX = {"phrase": "", "facts": None, "ready": False}
+_WX_NUM = {
+    "ноль": 0, "ноля": 0, "один": 1, "одну": 1, "одного": 1, "два": 2, "две": 2, "двух": 2,
+    "три": 3, "трех": 3, "четыре": 4, "четырех": 4, "пять": 5, "пяти": 5,
+    "шесть": 6, "шести": 6, "семь": 7, "семи": 7, "восемь": 8, "восьми": 8,
+    "девять": 9, "девяти": 9, "десять": 10, "десяти": 10,
+    "одиннадцать": 11, "одиннадцати": 11, "двенадцать": 12, "двенадцати": 12,
+    "тринадцать": 13, "тринадцати": 13, "четырнадцать": 14, "четырнадцати": 14,
+    "пятнадцать": 15, "пятнадцати": 15, "шестнадцать": 16, "шестнадцати": 16,
+    "семнадцать": 17, "семнадцати": 17, "восемнадцать": 18, "восемнадцати": 18,
+    "девятнадцать": 19, "девятнадцати": 19, "двадцать": 20, "двадцати": 20,
+}
+_WX_KIND = (
+    (("гроз", "молни"), "storm"),
+    (("снег", "снеж", "метел", "пург"), "snow"),
+    (("дожд", "ливн", "морос"), "rain"),
+    (("туман", "мгла", "мглы"), "fog"),
+    (("ясн", "солнеч", "солнц"), "sun"),
+    (("облач", "пасмур", "туч"), "cloud"),
+    (("ветер", "ветрен"), "wind"),
+)
+_WX_SKIP = {
+    "улице", "улица", "окном", "дворе", "целом", "общем", "доме", "комнате", "квартире",
+    "мире", "принципе", "области", "районе", "ближайшее", "ближайшие", "это", "этот", "эта",
+}
+_WX_LEAD = {"городе", "город", "стране", "страна", "столице", "поселке", "селе", "деревне"}
+_WX_PAIR = {"санкт", "нижний", "набережные", "улан", "йошкар", "нью", "лос", "сан", "ростов", "кривой", "старый", "великий"}
+_WX_SAID = {
+    "sun": "ясно", "cloud": "облачно", "rain": "дождь", "snow": "снег",
+    "storm": "гроза", "fog": "туман", "wind": "ветрено",
+}
+
+
+def weather_place(phrase):
+    """Город или страна из фразы. Пусто — спрашивают про место, где стоит колонка."""
     text = " ".join(phrase.lower().replace("ё", "е").replace("?", " ").split())
-    outside = any(w in text for w in ("на улице", "за окном", "снаружи", "на дворе"))
-    if "погод" in text or (outside and any(w in text for w in ("температур", "градус", "холодно", "тепло", "жарко"))):
-        return "weather"
-    if "температур" in text or "сколько градусов" in text or "сколько тепла" in text:
-        return "temp"
+    found = re.search(r"\bво?\s+(.+)$", text)
+    if not found:
+        return ""
+    words = []
+    for word in re.sub(r"[^а-яё\-]", " ", found.group(1)).split():
+        if word in ("сегодня", "завтра", "послезавтра", "сейчас", "утром", "вечером", "ночью", "днем", "пожалуйста"):
+            break
+        if word in _WX_LEAD:
+            continue
+        if word in _WX_SKIP:
+            return ""
+        words.append(word)
+        if len(words) == 2:
+            break
+    if not words:
+        return ""
+    if len(words) == 2 and words[0] not in _WX_PAIR:
+        words = words[:1]
+    return " ".join(words)
+
+
+def weather_from_text(text):
+    """Температура и явление из уже сказанного ответа. (None, "") — в тексте этого нет."""
+    raw = " ".join((text or "").lower().replace("ё", "е").replace("−", "-").split())
+    temp = None
+    found = re.search(r"минус\s+(\d{1,2}|[а-яё]+)", raw)
+    if found:
+        token = found.group(1)
+        number = int(token) if token.isdigit() else _WX_NUM.get(token)
+        if number is not None:
+            temp = -number
+    else:
+        found = re.search(r"(?:^|\s)[+\-]\s*(\d{1,2})(?:\s|$)", raw)
+        if found and found.group(0).strip()[0] in "+-":
+            sign = -1 if "-" in found.group(0) else 1
+            temp = sign * int(found.group(1))
+        else:
+            found = re.search(r"(\d{1,2})\s*(?:°|градус)", raw)
+            if found:
+                temp = int(found.group(1))
+                if "ниже нуля" in raw or re.search(r"минус\s+\d", raw):
+                    temp = -abs(temp)
+    kind = ""
+    for words, name in _WX_KIND:
+        if any(word in raw for word in words):
+            kind = name
+            break
+    return temp, kind
+
+
+def _place_queries(name):
+    seen = []
+    for item in (name, name[:-1] if len(name) > 4 and name[-1] in "еиу" else "",
+                 " ".join(name.split()[:-1] + [name.split()[-1][:-1]]) if " " in name and name.split()[-1][-1:] in "еиу" else ""):
+        item = " ".join(item.split())
+        if item and item not in seen:
+            seen.append(item)
+    return seen
+
+
+def _geo_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "yse-home"})
+    with urllib.request.urlopen(req, timeout=4) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+
+
+def here_point():
+    """Точка дома по внешнему адресу сервера. Кэш на шесть часов."""
+    now = time.time()
+    item = _WX.get("here")
+    if item and now - item[0] < 6 * 3600:
+        return item[1], item[2], item[3]
+    for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
+        try:
+            data = _geo_get(url)
+            if data.get("success") is False:
+                continue
+            lat, lon = float(data.get("latitude") or data.get("lat")), float(data.get("longitude") or data.get("lon"))
+            city = str(data.get("city") or "")
+            _WX["here"] = (now, lat, lon, city)
+            return lat, lon, city
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return None, None, ""
+
+
+def geocode_place(name):
+    for query in _place_queries(name):
+        url = "https://geocoding-api.open-meteo.com/v1/search?count=1&language=ru&format=json&name=" + urllib.parse.quote(query)
+        try:
+            data = _geo_get(url)
+            rows = data.get("results") or []
+            if rows:
+                row = rows[0]
+                return float(row["latitude"]), float(row["longitude"]), str(row.get("name") or query)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return None, None, ""
+
+
+def wmo_kind(code):
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return "cloud"
+    if code in (0, 1):
+        return "sun"
+    if code in (2, 3):
+        return "cloud"
+    if code in (45, 48):
+        return "fog"
+    if code in (71, 73, 75, 77, 85, 86):
+        return "snow"
+    if code in (95, 96, 99):
+        return "storm"
+    if code >= 51:
+        return "rain"
+    return "cloud"
+
+
+def forecast_at(lat, lon):
+    url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+           "&current=temperature_2m,weather_code&timezone=auto") % (lat, lon)
+    try:
+        data = _geo_get(url)
+        cur = data.get("current") or {}
+        return {"temp": int(round(float(cur["temperature_2m"]))), "kind": wmo_kind(cur.get("weather_code"))}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def weather_facts(phrase):
+    """Интернет-прогноз: город из фразы или текущее место."""
+    place = weather_place(phrase)
+    if place:
+        lat, lon, title = geocode_place(place)
+    else:
+        lat, lon, title = here_point()
+    if lat is None:
+        return None
+    facts = forecast_at(lat, lon)
+    if not facts:
+        return None
+    facts["where"] = title or place
+    log("weather %s %s %s" % (facts["where"] or "здесь", facts["temp"], facts["kind"]))
+    return facts
+
+
+def weather_prefetch(phrase):
+    facts = weather_facts(phrase)
+    if _WX.get("phrase") != phrase:
+        return
+    _WX["facts"] = facts
+    _WX["ready"] = True
+    # Картинку ставим сразу, не дожидаясь фразы нейросети: иначе на матрице
+    # остаётся кружок «думаю», пока ответ ещё только готовится.
+    if facts and facts.get("temp") is not None:
+        show_weather_face(facts["temp"], facts.get("kind") or "cloud", 45)
+
+
+def weather_ready(phrase):
+    if _WX.get("phrase") != phrase:
+        return None
+    for _ in range(8):
+        if _WX.get("ready"):
+            return _WX.get("facts")
+        time.sleep(0.15)
+    return _WX.get("facts") if _WX.get("phrase") == phrase else None
+
+
+def weather_sentence(facts, place):
+    if not facts or facts.get("temp") is None:
+        return ""
+    where = "в %s" % place if place else "за окном"
+    bit = degrees(facts["temp"])
+    cond = _WX_SAID.get(facts.get("kind") or "", "")
+    if bit and cond:
+        return "Сейчас %s %s, %s." % (where, bit, cond)
+    return "Сейчас %s %s." % (where, bit) if bit else ""
+
+
+def calm_think_face(ip):
+    """Кружок «думаю» не должен висеть поверх карточки и после неё."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.sendto(b"YSEIDLE", (ip, 18081))
+        sock.close()
+    except OSError:
+        pass
+
+
+def show_weather_face(temp, kind, seconds=40):
+    if os.environ.get("YSE_PLAY") == "http":
+        payload = {"kind": kind or "", "seconds": int(seconds)}
+        if temp is not None and temp > -80:
+            payload["temp"] = int(temp)
+        ip = speaker_ip()
+        if not ip:
+            return
+        req = urllib.request.Request(
+            "http://%s:18080/api/weather" % ip,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            urllib.request.urlopen(req, timeout=2).read()
+        except OSError:
+            log("weather face fail")
+            return
+        log("weather face %s %s %ss" % (payload.get("temp", ""), kind or "", int(seconds)))
+        calm_think_face(ip)
+        return
+    if temp is not None and temp > -80:
+        show_temp(temp)
+
+
+def maybe_weather_face(text, seconds=25):
+    phrase = turn.get("phrase") or ""
+    if not phrase or climate_kind(phrase) != "weather":
+        return
+    seconds = int(seconds)
+    if (turn.get("weather_text") == text and turn.get("weather_shown") == phrase
+            and turn.get("weather_hold") == seconds):
+        return
+    temp, kind = weather_from_text(text)
+    # Картинку рисуем по словам ответа. Чужой текст вроде кнопки страницы её не включает.
+    if temp is None and not kind:
+        return
+    if temp is None or not kind:
+        facts = weather_ready(phrase)
+        if facts:
+            if temp is None:
+                temp = facts.get("temp")
+            if not kind:
+                kind = facts.get("kind") or ""
+    if temp is None and not kind:
+        return
+    turn["weather_shown"] = phrase
+    turn["weather_text"] = text
+    turn["weather_hold"] = seconds
+    show_weather_face(temp, kind or "cloud", seconds)
+
+
+def climate_kind(phrase):
+    return yse_route.climate_kind(yse_route.norm(phrase), [])
+
+
+# Вопрос про осадки: какое явление, какие condition Яндекса, как сказать что его нет.
+PRECIP = (
+    (("снег", "снеж", "метел", "пург"), ("snowy", "snowy-rainy"), "снег", "снега"),
+    (("дожд", "ливн"), ("rainy", "pouring", "lightning-rainy", "snowy-rainy"), "дождь", "дождя"),
+    (("гроз",), ("lightning", "lightning-rainy"), "гроза", "грозы"),
+)
+
+
+def precip_when(phrase, data):
+    """Когда ждать снег или дождь по прогнозу дома. Пусто — это обычный вопрос о погоде."""
+    text = phrase.lower().replace("ё", "е")
+    for words, conds, name, missing in PRECIP:
+        if not any(word in text for word in words):
+            continue
+        now = (data.get("condition") or "") in conds
+        today = ((data.get("today") or {}).get("condition") or "") in conds
+        tomorrow = ((data.get("tomorrow") or {}).get("condition") or "") in conds
+        if now:
+            said = "Сейчас идёт %s." % name
+        elif today and tomorrow:
+            said = "%s ожидается сегодня и завтра." % name.capitalize()
+        elif today:
+            said = "%s ожидается сегодня." % name.capitalize()
+        elif tomorrow:
+            said = "%s ожидается завтра." % name.capitalize()
+        else:
+            said = "Сегодня и завтра %s не ожидается." % missing
+        bit = degrees(data.get("temperature"))
+        cond = CONDITIONS.get(data.get("condition") or "")
+        if bit and cond:
+            said += " Сейчас на улице %s, %s." % (bit, cond)
+        elif bit:
+            said += " Сейчас на улице %s." % bit
+        elif cond:
+            said += " Сейчас на улице %s." % cond
+        return said
     return ""
 
 
@@ -3206,6 +4515,9 @@ def climate_answer(phrase, kind):
         return "%s: %s." % (data.get("room") or "Там", degrees(data["temperature"]))
     if not data.get("ok"):
         return "Нет данных о погоде."
+    when = precip_when(phrase, data)
+    if when:
+        return when
     low = phrase.lower()
     day = data.get("tomorrow") if "завтра" in low else None
     if day:
@@ -3264,7 +4576,7 @@ def climate_answer(phrase, kind):
 def room_temp_loop():
     """Температура комнаты для экрана Мини 2: раз в 5 минут в temp.now."""
     while True:
-        data = ha_post("/api/yse_station/climate", b'{"text":"","kind":"temp"}', timeout=8)
+        data = ha_post("/api/yse_station/climate", b'{"text":"","kind":"temp"}', timeout=8, hold=False)
         if data and data.get("ok"):
             show_temp(data["temperature"], "temp.now")
         time.sleep(300)
@@ -3312,19 +4624,38 @@ def alarm_sentence(body):
     return "Будильник поставлен на %s. Прозвенит через %s." % (clock, span_words(left))
 
 
-def answer_heard(phrase, audio=b"", follow=False, stream=False):
+def stray_phrase(phrase):
+    """Чужой звук без русской речи: телевизор, обрывок. В Google не отправляем."""
+    letters = [ch for ch in (phrase or "") if ch.isalpha()]
+    if not letters:
+        return True
+    cyr = 0
+    for ch in letters:
+        low = ch.lower().replace("ё", "е")
+        if "а" <= low <= "я":
+            cyr += 1
+    return cyr * 2 < len(letters)
+
+
+def answer_heard(phrase, audio=b"", follow=False, stream=False, captured=None):
     """audio — звук фразы (для узнавания голоса), stream — колонка умеет окно продолжения."""
     quiet = pcm_rms(audio)
+    if phrase_cancelled():
+        voice_event("drop", reason="cancelled")
+        return False
     log("hear%s %s rms %.0f" % (" follow" if follow else "", phrase or "empty", quiet))
     if follow and phrase and echoes_reply(phrase) and not enroll_repeat(phrase):
+        voice_event("drop", reason="echo")
         log("hear follow echo dropped %s" % phrase)
         return False
     if not phrase and quiet < float(os.environ.get("YSE_QUIET_RMS", "220") or "220"):
+        voice_event("drop", reason="empty_quiet")
         log("hear empty quiet")
         if follow and enroll.get("step"):
             enroll_nudge()
         return False
     if not phrase:
+        voice_event("empty", prompt=not follow)
         if not follow:
             line = missed_sentence()
             publish_heard(line)
@@ -3338,6 +4669,13 @@ def answer_heard(phrase, audio=b"", follow=False, stream=False):
                     with turn_lock:
                         turn["busy"] = False
         return False
+    if not claim_keep(phrase, quiet, captured):
+        voice_event("drop", reason="arbitration")
+        return False
+    if phrase_cancelled():
+        voice_event("drop", reason="cancelled_after_claim")
+        return False
+    voice_event("claimed")
     publish_heard(phrase)
     emb = voice_embed(cut_chime(audio)) if audio else None
     best = identify(emb)
@@ -3347,14 +4685,22 @@ def answer_heard(phrase, audio=b"", follow=False, stream=False):
         tell_ha_speaker(person[0] if person else "незнакомый", best[1], (item or {}).get("ha", ""))
     with talk_lock:
         with turn_lock:
+            if phrase_cancelled():
+                voice_event("drop", reason="cancelled_before_reply")
+                return False
+            turn["sid"] = getattr(_voice_ctx, "sid", None)
             turn["busy"] = True
             turn["cut"] = False
         try:
-            ok = reply(phrase, follow, brain_name(speaker_settings().get("nn.txt")), person, emb)
+            brain = brain_name(speaker_settings().get("nn.txt"))
+            voice_event("reply_start", brain=brain)
+            ok = reply(phrase, follow, brain, person, emb)
+            voice_event("reply_end", ok=bool(ok), cut=turn["cut"])
         finally:
             with turn_lock:
+                turn.pop("sid", None)
                 turn["busy"] = False
-    if ok and stream and not turn["cut"]:
+    if ok and stream and not turn["cut"] and not phrase_cancelled():
         open_follow()
     return ok
 
@@ -3399,6 +4745,7 @@ class SpeechEnd:
         self.chime_done = not chime
         self.loud_run = 0
         self.floor = 0.0
+        self.initial_levels = []
         self.samples = 0
         self.speech_ms = 0
         self.last_speech = -1
@@ -3413,11 +4760,19 @@ class SpeechEnd:
         samples, level = self.level(pcm)
         at = self.samples / 16.0
         self.samples += len(samples)
-        # После озвучки в clean ещё хвост своего голоса — в окне продолжения первые сотни мс глушим.
+        # Защита от хвоста озвучки у Linux-колонок. У Макса ждём AudioTrack.
         if at < self.settle_ms:
             return b"\0" * len(pcm), False
         if self.floor == 0.0 or level < self.floor:
             self.floor = max(level, 1.0)
+        if (self.session is None and self.chime_done and not self.settle_ms
+                and not self.started and at <= 700 and os.environ.get("YSE_PLAY") == "http"):
+            # Без Silero фраза с первого кадра может стать оценкой фонового шума.
+            # Подтверждаем её по спаду после >=120 мс, но не по постоянному гулу.
+            if len(self.initial_levels) == 6 and min(self.initial_levels) > max(60.0, level * 2.5):
+                self.started = True
+                self.last_speech = at - 20
+            self.initial_levels = self.initial_levels[-5:] + [level]
         if not self.chime_done and at < 2500 and level > max(2000.0, self.floor * 30):
             self.loud_run += 1
             return b"\0" * len(pcm), False
@@ -3468,6 +4823,7 @@ async def listen_yandex(sock, head, token, audio, result):
     ends = SpeechEnd(head["chime"], head["wait"], head.get("settle", 0))
     async with websockets.connect("wss://uniproxy.alice.yandex.net/uni.ws", open_timeout=5,
                                   max_size=4_000_000) as ws:
+        voice_event("asr_connected", vad="silero" if ends.session is not None else "level")
         await ws.send(json.dumps({"event": {"header": {
             "messageId": str(uuid.uuid4()), "name": "SynchronizeState", "namespace": "System"
         }, "payload": {"accept_invalid_auth": True, "auth_token": token,
@@ -3479,6 +4835,7 @@ async def listen_yandex(sock, head, token, audio, result):
                        "advancedASROptions": {"partial_results": True}}}}))
 
         async def results():
+            first_text = True
             async for msg in ws:
                 if isinstance(msg, bytes):
                     continue
@@ -3486,27 +4843,35 @@ async def listen_yandex(sock, head, token, audio, result):
                 header = directive.get("header") or {}
                 payload = directive.get("payload") or {}
                 if header.get("name") == "EventException":
+                    voice_event("asr_refused")
                     raise RuntimeError("asr refused")
                 if header.get("name") != "Result":
                     continue
                 hyps = payload.get("recognition") or []
                 if hyps:
                     result["text"] = str(hyps[0].get("normalized") or "")
+                    if first_text and result["text"].strip():
+                        voice_event("asr_first_text", chars=len(result["text"]))
+                        first_text = False
                 if payload.get("endOfUtt"):
                     result["eou"] = time.time()
                     return
 
         reader = asyncio.create_task(results())
-        pending = b""
+        pending = head.pop("first", b"")
         began = time.time()
         while not reader.done() and time.time() - began < LISTEN_WALL:
-            try:
-                data = await asyncio.wait_for(loop.sock_recv(sock, 8192), 1.0)
-            except asyncio.TimeoutError:
-                data = None
-            if data == b"":
-                break
-            if data:
+            if phrase_cancelled():
+                reader.cancel()
+                return
+            if len(pending) < FRAME:
+                try:
+                    data = await asyncio.wait_for(loop.sock_recv(sock, 8192), 1.0)
+                except asyncio.TimeoutError:
+                    continue
+                if not data:
+                    voice_event("mic_eof", frames=len(audio) // FRAME)
+                    break
                 pending += data
             while len(pending) >= FRAME:
                 frame, pending = pending[:FRAME], pending[FRAME:]
@@ -3515,6 +4880,7 @@ async def listen_yandex(sock, head, token, audio, result):
                 await ws.send(struct.pack(">I", 1) + frame)
                 if over and result["vad_end"] is None:
                     result["vad_end"] = time.time()
+                    voice_event("vad_end", spoke=ends.started, frames=len(audio) // FRAME)
             if result["vad_end"] and (not ends.started or time.time() - result["vad_end"] > 1.2):
                 break
         if not reader.done():
@@ -3542,17 +4908,17 @@ def listen_local(sock, head):
     """Конец фразы по Silero VAD, текст — выбранным распознаванием по всей записи."""
     ends = SpeechEnd(head["chime"], head["wait"], head.get("settle", 0))
     audio = bytearray()
-    pending = b""
+    pending = head.pop("first", b"")
     sock.settimeout(1.0)
     began = time.time()
-    while time.time() - began < LISTEN_WALL:
-        try:
-            data = sock.recv(8192)
-        except socket.timeout:
-            data = None
-        if data == b"":
-            break
-        if data:
+    while time.time() - began < LISTEN_WALL and not phrase_cancelled():
+        if len(pending) < FRAME:
+            try:
+                data = sock.recv(8192)
+            except socket.timeout:
+                continue
+            if not data:
+                break
             pending += data
         over = False
         while len(pending) >= FRAME:
@@ -3566,11 +4932,69 @@ def listen_local(sock, head):
     return ends.started, bytes(audio)
 
 
+def confirm_mic(sock):
+    """Подтверждение YSE1 ack=1 только после полного кадра. Не потерять его для ASR."""
+    first = bytearray()
+    while len(first) < FRAME:
+        chunk = sock.recv(FRAME - len(first))
+        if not chunk:
+            return b""
+        first.extend(chunk)
+    sock.sendall(b"ready\n")
+    return bytes(first)
+
+
+def finish_listen(sock):
+    """stop — односторонний сигнал. Потеря соединения не отменяет распознанную команду."""
+    try:
+        sock.settimeout(1.5)
+        sock.sendall(b"stop\n")
+        if getattr(_voice_ctx, "sid", None):
+            _voice_ctx.stop_at = time.monotonic()
+        voice_event("stop_sent")
+    except OSError as exc:
+        voice_event("stop_failed", error=type(exc).__name__)
+
+
 class ListenHandler(socketserver.BaseRequestHandler):
     """Поток с колонки после слова: строка «YSE1 lag=.. chime=..», дальше s16le 16 кГц моно.
     Сервер отвечает «stop», когда фраза кончилась, и сам отвечает голосом."""
 
     def handle(self):
+        connected = time.time()
+        try:
+            self.listen(connected)
+        except Exception as exc:
+            tb = exc.__traceback__
+            while tb.tb_next:
+                tb = tb.tb_next
+            voice_event("error", error=type(exc).__name__, function=tb.tb_frame.f_code.co_name,
+                        line=tb.tb_lineno)
+            raise
+        finally:
+            sid = getattr(_voice_ctx, "sid", None)
+            if sid:
+                with _listen_lock:
+                    _listening.pop(sid, None)
+                # После обработки пустого окна Android ещё может слать последние кадры.
+                # close с непрочитанным PCM даёт TCP RST раньше, чем клиент прочитает stop.
+                # Здесь решение уже принято: остаток звука не участвует в распознавании.
+                stop_at = getattr(_voice_ctx, "stop_at", None)
+                if stop_at is not None:
+                    try:
+                        for _ in range(16):
+                            left = stop_at + 0.25 - time.monotonic()
+                            self.request.settimeout(max(0.0, left))
+                            if not self.request.recv(8192):
+                                break
+                    except (TimeoutError, BlockingIOError):
+                        pass
+                    except OSError as exc:
+                        voice_event("close_error", error=type(exc).__name__)
+                voice_event("closed", cancelled=phrase_cancelled())
+                _voice_ctx.__dict__.clear()
+
+    def listen(self, connected):
         sock = self.request
         sock.settimeout(3.0)
         try:
@@ -3591,11 +5015,46 @@ class ListenHandler(socketserver.BaseRequestHandler):
             speaker_ip()
         fields = dict(item.split("=", 1) for item in line.decode("ascii", "replace").split()[1:] if "=" in item)
         follow = fields.get("follow") == "1"
+        is_max = os.environ.get("YSE_PLAY") == "http"
+        ack = is_max and line.startswith(b"YSE1 ") and fields.get("ack") == "1"
+        if is_max:
+            sid = fields.get("sid", "")
+            if not re.fullmatch("[a-f0-9]{16}", sid):
+                sid = uuid.uuid4().hex[:16]
+            with _listen_lock:
+                if sid in _listening:
+                    voice_event("duplicate", sid=sid)
+                    return
+                _voice_ctx.sid = sid
+                _voice_ctx.start = time.monotonic()
+                _voice_ctx.cancel = _listening[sid] = threading.Event()
+            voice_event("open", follow=follow, ack=ack)
+        first = b""
+        if ack:
+            try:
+                first = confirm_mic(sock)
+            except OSError as exc:
+                voice_event("first_failed", error=type(exc).__name__)
+                return
+            if not first:
+                voice_event("first_failed", error="eof")
+                return
+            voice_event("first_frame")
+            log("listen%s first frame %.3fs" % (" follow" if follow else "", time.time() - connected))
+            if not follow and _client_ok(self.client_address[0]):
+                cut_turn()
+        if not follow and line.startswith(b"YSE1") and _client_ok(self.client_address[0]):
+            yse_life.note_wake()
         head = {"lag": int(fields.get("lag", "0") or 0), "chime": fields.get("chime", "1") == "1",
                 "wait": int(FOLLOW_SECONDS * 1000) if follow else 5000,
-                "settle": 700 if follow else 0}
+                "settle": 700 if follow and not is_max else 0, "first": first}
         settings = speaker_settings()
         engine = stt_engine(settings)
+        if phrase_cancelled():
+            finish_listen(sock)
+            voice_event("drop", reason="cancelled")
+            return
+        voice_event("asr_start", engine=engine if engine in STT else "other", lag=head["lag"])
         started = time.time()
         phrase = ""
         audio = bytearray()
@@ -3611,28 +5070,36 @@ class ListenHandler(socketserver.BaseRequestHandler):
                 if result["eou"] and result["vad_end"]:
                     tail = " eou-vad %+.2fs" % (result["eou"] - result["vad_end"])
             except Exception as exc:
+                voice_event("asr_fallback", error=type(exc).__name__, frames=len(audio) // FRAME)
                 log("listen yandex fail %s" % type(exc).__name__)
                 how = "yandex"
             sock.setblocking(True)
-        if how == engine:
+        if how == engine and not phrase_cancelled():
             spoke, more = listen_local(sock, head)
             audio += more
+            result["spoke"] = spoke
             phrase = recognize(bytes(audio)) if spoke else ""
             if follow and not phrase:
                 phrase = early_follow_phrase(bytes(audio))
                 if phrase:
                     tail += " early"
         heard_at = time.time()
+        voice_event("asr_end", frames=len(audio) // FRAME, rms=round(pcm_rms(audio)),
+                    spoke=result["spoke"], eou=bool(result["eou"]), chars=len(phrase),
+                    streaming=how.startswith("yandex-stream"))
+        finish_listen(sock)
+        if phrase_cancelled():
+            voice_event("drop", reason="cancelled")
+            return
         if follow and phrase:
             # На тишине окна продолжения Яндекс выдумывает английские слова («please», «jacket»).
             silent = how.startswith("yandex-stream") and not result["spoke"]
-            if silent or not re.search(r"[а-яё]", phrase.lower()) or (echoes_reply(phrase) and not enroll_repeat(phrase)):
+            reason = ("silent" if silent else "language" if not re.search(r"[а-яё]", phrase.lower())
+                      else "echo" if echoes_reply(phrase) and not enroll_repeat(phrase) else "")
+            if reason:
+                voice_event("follow_filtered", reason=reason)
                 tail += " dropped %s" % phrase
                 phrase = ""
-        try:
-            sock.sendall(b"stop\n")
-        except OSError:
-            pass
         log("listen%s lag %d %s %.1fs audio, %.2fs%s: %s" % (" follow" if follow else "", head["lag"], how,
                                                               len(audio) / 32000.0, heard_at - started, tail,
                                                               phrase or "-"))
@@ -3641,7 +5108,7 @@ class ListenHandler(socketserver.BaseRequestHandler):
             pcm = louder(cut_chime(audio))
             threading.Thread(target=compare_stt, args=(pcm, "yandex", phrase, 0.0, settings.get("wake.txt")),
                              daemon=True).start()
-        answer_heard(phrase, audio, follow, True)
+        answer_heard(phrase, audio, follow, True, connected - min(1500, max(0, head["lag"])) / 1000)
 
 
 class ListenServer(socketserver.ThreadingTCPServer):
@@ -3659,8 +5126,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path.partition("?")[0] == "/v1/night":
+            if not _client_ok(self.client_address[0]):
+                self.send_error(403)
+                return
+            self.send_json(yse_life.night_view())
+            return
         if self.path.partition("?")[0] == "/v1/voices":
             self.send_json(voices_view())
+            return
+        if self.path.partition("?")[0] == "/v1/health":
+            self.send_json(dict(yse_life.health(), catalog=_HOUSE["status"]))
             return
         if self.path.partition("?")[0] == "/v1/message":
             self.send_json({"self": SELF_NAME,
@@ -3680,6 +5156,25 @@ class Handler(BaseHTTPRequestHandler):
         speaker_ip()
         path, _, query = self.path.partition("?")
         client = self.client_address[0]
+        if path == "/v1/cancel":
+            if os.environ.get("YSE_PLAY") != "http" or not _client_ok(client):
+                self.send_error(403)
+                return
+            if self.headers.get("Content-Length") != "16":
+                self.send_error(400)
+                return
+            sid = self.rfile.read(16).decode("ascii", "replace")
+            if not re.fullmatch("[a-f0-9]{16}", sid):
+                self.send_error(400)
+                return
+            with _listen_lock:
+                flag = _listening.get(sid)
+                if flag is not None:
+                    flag.set()
+            cut = flag is not None and cut_turn(sid)
+            voice_event("cancel", sid=sid, found=flag is not None, cut=cut)
+            self.send_json({"ok": flag is not None})
+            return
         if path == "/v1/say":
             body = self.read_json(1200)
             if client != "127.0.0.1":
@@ -3687,9 +5182,62 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json({"ok": message_say(body.get("text") or "", body.get("from") or "")})
             return
+        if path == "/v1/monitor/pcm":
+            if client != "127.0.0.1":
+                self.send_error(403)
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > 200000:
+                self.send_error(400)
+                return
+            yse_life.feed(self.rfile.read(length))
+            self.send_json({"ok": True})
+            return
+        if path == "/v1/monitor/source":
+            if client != "127.0.0.1":
+                self.send_error(403)
+                return
+            body = self.read_json(400)
+            if body.get("on") is False:
+                self.send_json(yse_life.source_stop())
+            else:
+                self.send_json(yse_life.source_begin(body.get("listen") or 0))
+            return
+        if path == "/v1/monitor/off":
+            if client != "127.0.0.1":
+                self.send_error(403)
+                return
+            self.read_json(200)
+            self.send_json({"ok": True, "text": yse_life.stop_local()})
+            return
+        if path == "/v1/night":
+            if client != "127.0.0.1" and not _client_ok(client):
+                self.send_error(403)
+                return
+            body = self.read_json(600)
+            if client != "127.0.0.1" and set(body) != {"on"}:
+                self.send_error(403)
+                return
+            try:
+                text = yse_life.configure_night(body)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)})
+                return
+            self.send_json(dict(yse_life.night_view(), ok=True, text=text))
+            return
+        if path == "/v1/monitor":
+            if client != "127.0.0.1" and not _client_ok(client):
+                self.send_error(403)
+                return
+            body = self.read_json(400)
+            if body.get("on") is False:
+                self.send_json({"ok": True, "text": yse_life.end()})
+            else:
+                self.send_json({"ok": True, "text": yse_life.begin(body.get("who") or "")})
+            return
         if path == "/v1/message":
             body = self.read_json(1200)
-            if client not in ("127.0.0.1", SPEAKER[1]):
+            if not _client_ok(client):
                 self.send_error(403)
                 return
             text = " ".join(str(body.get("text") or "").split())[:300]
@@ -3713,18 +5261,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(voices_change(body if isinstance(body, dict) else {}))
             return
         if path == "/v1/alarm-hear":
+            # Старые клиенты присылают дублирующую запись. Будильник гасит локальный spotter.
+            self.close_connection = True
             length = int(self.headers.get("Content-Length") or "0")
-            pcm = self.rfile.read(length) if 0 < length <= 16000 * 2 * 4 else b""
-            hit = False
-            said = ""
-            if pcm:
-                try:
-                    said = hear_text(pcm)
-                except Exception as exc:
-                    log("alarm hear fail %s" % type(exc).__name__)
-                hit = is_stop(said)
-                log("alarm hear %s" % (said or "-"))
-            data = b"stop\n" if hit else b"no\n"
+            if not 0 <= length <= 128000:
+                self.send_error(413)
+                return
+            self.rfile.read(length)
+            data = b"no\n"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(data)))
@@ -3732,32 +5276,25 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         if path == "/v1/stop":
-            length = int(self.headers.get("Content-Length") or "0")
-            if 0 < length <= 64:
-                self.rfile.read(length)
-            if os.environ.get("YSE_PLAY") == "http":
-                body = b'{"was":true}' if cut_turn() else b'{"was":false}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+            if not _client_ok(client):
+                self.send_error(403)
                 return
-            threading.Thread(target=speaker_text, daemon=True, args=(
-                "[ -f /tmp/alarm.ring ] && { touch %s/alarm.stop; "
-                "pid=$(cat /tmp/alarm.play 2>/dev/null); [ -n \"$pid\" ] && kill $pid 2>/dev/null; true; }"
-                % ROOT,)).start()
-            with turn_lock:
-                speaking = bool(turn["busy"])
-            if speaking:
-                body = b'{"was":false,"busy":true}'
-            else:
-                body = b'{"was":true,"busy":false}' if cut_turn() else b'{"was":false,"busy":false}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            length = int(self.headers.get("Content-Length") or "0")
+            if not 0 <= length <= 64:
+                self.send_error(400)
+                return
+            event = self.rfile.read(length).strip()
+            if event == b"wake" and os.environ.get("YSE_PLAY") != "http":
+                # Linux MWW может услышать саму колонку. Сохраняем протокол busy.
+                threading.Thread(target=speaker_text, daemon=True, args=(
+                    "[ -f /tmp/alarm.ring ] && { touch %s/alarm.stop; "
+                    "pid=$(cat /tmp/alarm.play 2>/dev/null); [ -n \"$pid\" ] && kill $pid 2>/dev/null; true; }"
+                    % ROOT,)).start()
+                self.send_json({"was": False, "busy": bool(turn["busy"])})
+                return
+            was = cut_turn()
+            log("interrupt base=%s event=%s cut=%d" % (BASE, "wake" if event == b"wake" else "stop", was))
+            self.send_json({"was": was, "busy": False})
             return
         if path == "/v1/alarm":
             length = int(self.headers.get("Content-Length") or "0")
@@ -3789,12 +5326,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             pcm = self.rfile.read(length)
+            captured = time.time() - len(pcm) / 32000
             phrase = ""
             try:
                 phrase = recognize(pcm)
             except Exception as exc:
                 log("hear fail %s" % type(exc).__name__)
-            ok = answer_heard(phrase, pcm)
+            ok = answer_heard(phrase, pcm, captured=captured)
             data = b'{"ok":true}' if ok else b'{"ok":false}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -3804,7 +5342,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/v1/settings":
             folder = os.environ.get("YSE_SETTINGS", "").strip()
-            if not folder or client not in ("127.0.0.1", SPEAKER[1]):
+            if not folder or not _client_ok(client):
                 self.send_error(403)
                 return
             body = self.read_json(4000)
@@ -3830,7 +5368,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/v1/speak":
             body = self.read_json(2000)
-            if client not in ("127.0.0.1", SPEAKER[1]):
+            if not _client_ok(client):
                 self.send_error(403)
                 return
             said = " ".join(str(body.get("text") or "").split())[:400]
@@ -3867,6 +5405,9 @@ class Handler(BaseHTTPRequestHandler):
         if not phrase:
             self.send_response(400)
             self.end_headers()
+            return
+        if not claim_keep(phrase, 0):
+            self.send_json({"ok": False, "reason": "duplicate"})
             return
         publish_heard(phrase)
         with talk_lock:
@@ -3916,11 +5457,13 @@ def ensure_room_settings():
 
 if __name__ == "__main__":
     ensure_room_settings()
+    start_voice_log()
     log("talk listening %s" % PORT)
     dialog_load()
-    threading.Thread(target=lambda: hear_text(b"\0" * 4000), daemon=True).start()
+    threading.Thread(target=house_catalog, daemon=True).start()
     threading.Thread(target=room_temp_loop, daemon=True).start()
     threading.Thread(target=stt_warm_loop, daemon=True).start()
+    yse_life.start()
     listen = ListenServer((HOST, LISTEN_PORT), ListenHandler)
     threading.Thread(target=listen.serve_forever, daemon=True).start()
     log("listen stream %s" % LISTEN_PORT)

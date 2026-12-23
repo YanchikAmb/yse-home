@@ -26,7 +26,7 @@ from wyoming.snd import Played
 from wyoming.vad import VoiceStopped
 
 BASE = int(os.environ.get("YSE_BASE", "18765"))
-SPEAKER_IP = os.environ.get("YSE_SPEAKER", "192.168.209.105")
+SPEAKER_IP = os.environ.get("YSE_SPEAKER", "")
 NAME = os.environ.get("YSE_NAME", "Колонка")
 AREA = os.environ.get("YSE_AREA", "") or None
 SAT_PORT = int(os.environ.get("YSE_SAT_PORT", "10700"))

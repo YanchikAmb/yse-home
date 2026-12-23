@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 _SEEN: dict[str, str] = {}
+_SKIPPED: set[str] = set()
 
 
 def _private(ip: str) -> bool:
@@ -40,10 +41,29 @@ def _base() -> str:
     return (os.environ.get("YSE_BASE", "18765") or "18765").strip()
 
 
+def _service_ips() -> set[str]:
+    """Адрес сервиса и соседний адрес прокси. Пакет оттуда — не колонка.
+
+    Колонка шлёт слово на адрес сервиса, прокси передаёт его на этот компьютер
+    уже со своего адреса. Если запомнить его как колонку, ответ уходит в никуда.
+    """
+    found = set()
+    for key in ("YSE_HOST_IP", "YSE_IP", "YSE_SHIM_IP"):
+        value = (os.environ.get(key) or "").strip()
+        if _private(value):
+            found.add(value)
+    return found
+
+
 def note(ip: str, base: str = "") -> str:
     """Запоминает адрес, если это частный IPv4. Повтор того же адреса ничего не пишет."""
     ip = (ip or "").strip()
     if not _private(ip):
+        return ""
+    if ip in _service_ips():
+        if ip not in _SKIPPED:
+            _SKIPPED.add(ip)
+            print("peer skip %s" % ip, flush=True)
         return ""
     base = (base or _base()).strip() or "18765"
     if _SEEN.get(base) == ip:
@@ -76,7 +96,7 @@ def current_for(base: str, fallback: str = "") -> str:
         ip = path_for(base).read_text(encoding="utf-8").strip()
     except OSError:
         ip = ""
-    if _private(ip):
+    if _private(ip) and ip not in _service_ips():
         return ip
     return fallback
 

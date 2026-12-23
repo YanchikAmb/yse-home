@@ -1,12 +1,45 @@
 from datetime import datetime, timezone
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
-from homeassistant.const import LIGHT_LUX, EntityCategory, UnitOfPower, UnitOfTemperature
+from homeassistant.const import LIGHT_LUX, PERCENTAGE, EntityCategory, UnitOfPower, UnitOfTemperature
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import DOMAIN
 from .entity import StationEntity
 from .people import SIGNAL_SPEAKER
+
+
+# Показания, которые колонка сама разобрала. Батарея — только вместе с климатом,
+# чтобы телефон без температуры не становился датчиком.
+_BLE_METRICS = (
+    ("temp", "температура", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, 2),
+    ("hum", "влажность", SensorDeviceClass.HUMIDITY, PERCENTAGE, 1),
+    ("bat", "батарея", SensorDeviceClass.BATTERY, PERCENTAGE, 0),
+)
+
+
+def _ble_points(coordinator, entry_id, title, seen):
+    ble = (coordinator.data or {}).get("ble") or {}
+    fresh = []
+    for dev in ble.get("devices") or []:
+        if not isinstance(dev, dict):
+            continue
+        if dev.get("temp") is None and dev.get("hum") is None:
+            continue
+        mac = (dev.get("mac") or "").upper()
+        if not mac:
+            continue
+        label = (dev.get("name") or "").strip() or mac[-8:]
+        for metric, caption, dev_class, unit, precision in _BLE_METRICS:
+            if dev.get(metric) is None:
+                continue
+            uid = "%s_%s" % (mac.replace(":", ""), metric)
+            if uid in seen:
+                continue
+            seen.add(uid)
+            fresh.append(BlePointSensor(
+                coordinator, entry_id, title, mac, metric, label, caption, dev_class, unit, precision))
+    return fresh
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -23,6 +56,15 @@ async def async_setup_entry(hass, entry, async_add_entities):
         BleCountSensor(coordinator, entry.entry_id, entry.title, "ble_count"),
         BleDevicesSensor(coordinator, entry.entry_id, entry.title, "ble_devices"),
     ])
+    seen = set()
+
+    def _discover():
+        fresh = _ble_points(coordinator, entry.entry_id, entry.title, seen)
+        if fresh:
+            async_add_entities(fresh)
+
+    coordinator.async_add_listener(_discover)
+    _discover()
 
 
 class SpeakerSensor(StationEntity, SensorEntity):
@@ -196,3 +238,43 @@ class BleDevicesSensor(StationEntity, SensorEntity):
             "sensors": ble.get("sensors"),
             "devices": ble.get("devices") or [],
         }
+
+
+class BlePointSensor(StationEntity, SensorEntity):
+    """Одно показание датчика, который слышит эта колонка."""
+
+    def __init__(self, coordinator, entry_id, title, mac, metric, label, caption, dev_class, unit, precision):
+        super().__init__(coordinator, entry_id, title, "ble_%s_%s" % (mac.replace(":", ""), metric))
+        self._attr_translation_key = None
+        self._attr_name = "%s %s" % (label, caption)
+        self._attr_device_class = dev_class
+        self._attr_native_unit_of_measurement = unit
+        self._attr_suggested_display_precision = precision
+        self._mac = mac
+        self._metric = metric
+
+    def _row(self):
+        ble = (self.coordinator.data or {}).get("ble") or {}
+        for dev in ble.get("devices") or []:
+            if isinstance(dev, dict) and (dev.get("mac") or "").upper() == self._mac:
+                return dev
+        return None
+
+    @property
+    def available(self):
+        row = self._row()
+        return super().available and row is not None and row.get(self._metric) is not None
+
+    @property
+    def native_value(self):
+        row = self._row()
+        if row is None:
+            return None
+        return row.get(self._metric)
+
+    @property
+    def extra_state_attributes(self):
+        row = self._row()
+        if row is None:
+            return None
+        return {"mac": self._mac, "rssi": row.get("rssi"), "kind": row.get("kind")}

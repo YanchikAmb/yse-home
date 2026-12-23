@@ -851,7 +851,7 @@ def cmd_server(args):
 STT_DIR = "/storage/yse/stt"
 STT_FILES = ("docker-compose.yml", "stt_server.py", "whisper.Dockerfile", "vosk.Dockerfile", "gigaam.Dockerfile")
 VOSK_URL = "https://alphacephei.com/vosk/models/%s.zip"
-VAD_URL = "https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx"
+VAD_URL = "https://github.com/snakers4/silero-vad/raw/v6.3/src/silero_vad/data/silero_vad.onnx"
 USER_PIP = "wyoming==1.5.4 vosk==0.3.45 'numpy<3' 'onnxruntime>=1.17' 'websockets>=12'"
 MUSIC_PIP = "yandex-music==3.2.2"
 TRAINER = "/storage/yse-mww/trainer"

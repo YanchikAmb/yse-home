@@ -188,6 +188,28 @@ def _scan_field() -> str:
         return ""
 
 
+HA_FILE = Path("/storage/yse/ha.url")
+
+
+def read_ha_url() -> str:
+    try:
+        url = HA_FILE.read_text(encoding="utf-8").strip().rstrip("/")
+    except OSError:
+        return ""
+    if not url.startswith(("http://", "https://")) or any(ch.isspace() for ch in url):
+        return ""
+    return url
+
+
+def save_ha_url(url: str) -> str:
+    url = (url or "").strip().rstrip("/")
+    if url and (not url.startswith(("http://", "https://")) or any(ch.isspace() for ch in url) or len(url) > 200):
+        raise ValueError("адрес начинается с http:// и без пробелов")
+    HA_FILE.parent.mkdir(parents=True, exist_ok=True)
+    HA_FILE.write_text((url + "\n") if url else "", encoding="utf-8")
+    return url
+
+
 def scan_columns_now(net: str) -> dict:
     mod = _scan_mod()
     network = mod.save_net(net)
@@ -454,6 +476,7 @@ def status_dict() -> dict:
         "columns": read_columns(),
         "scan_net": _scan_field(),
         "scan_net_set": bool(_scan_saved()),
+        "ha_url": read_ha_url(),
     }
 
 
@@ -499,6 +522,12 @@ PAGE = """<!DOCTYPE html>
   <div class="btnwrap"><button title="Не запускать lock после OTA" onclick="api('lock/disable')">Закрепитель выкл</button><span class="hint">no_lock</span></div>
   <div class="btnwrap"><button title="Разрешить автозакрепление" onclick="api('lock/enable')">Закрепитель вкл</button><span class="hint">SSH после OTA</span></div>
   <div class="btnwrap"><button title="Обновить статус и логи" onclick="refreshAll(true)">Обновить</button></div>
+</div>
+<h2>Дом</h2>
+<p class="hint">Сюда колонки отправляют команды вроде «включи свет». Адрес вписывается здесь, не в файлы колонок.</p>
+<div class="row">
+  <input id="ha-url" placeholder="http://192.168.1.10:8123" aria-label="Адрес Home Assistant" oninput="this.dataset.dirty='1'" style="padding:.45rem .6rem;border-radius:6px;border:1px solid #445;background:#1c2333;color:#e6e8ec;min-width:18rem">
+  <button type="button" onclick="saveHome()">Сохранить</button>
 </div>
 <h2>Колонки</h2>
 <p class="hint">Заводская колонка появляется, когда спрашивает обновление. Уже с оболочкой ищется кнопкой «Найти колонки в сети». «Открыть» — страница этой колонки. «Проверить», затем «Прошита».</p>
@@ -679,6 +708,10 @@ async function refreshAll(forceRebuild){
   if(scanNet && document.activeElement!==scanNet && !scanNet.dataset.dirty){
     scanNet.value=ST.scan_net||'';
   }
+  const haUrl=document.getElementById('ha-url');
+  if(haUrl && document.activeElement!==haUrl && !haUrl.dataset.dirty){
+    haUrl.value=ST.ha_url||'';
+  }
   const list=document.getElementById('col-list');
   if(list){
     const rows=ST.columns||[];
@@ -700,6 +733,13 @@ async function refreshAll(forceRebuild){
 async function postColumn(path, ip){
   const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip})});
   if(!r.ok){ alert(await r.text()); return; }
+  await refreshAll(true);
+}
+async function saveHome(){
+  const input=document.getElementById('ha-url');
+  const r=await fetch('/api/home',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:input?input.value:''})});
+  if(!r.ok){ alert(await r.text()); return; }
+  if(input) input.dataset.dirty='';
   await refreshAll(true);
 }
 async function findColumns(){
@@ -784,6 +824,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         RUN.mkdir(parents=True, exist_ok=True)
+        if path == "/api/home":
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8") if length else "{}")
+            except json.JSONDecodeError:
+                body = {}
+            try:
+                self._json(200, {"ok": True, "ha_url": save_ha_url(str(body.get("url", "")))})
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+            return
         if path == "/api/columns/scan":
             length = int(self.headers.get("Content-Length") or 0)
             try:

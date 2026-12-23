@@ -225,7 +225,7 @@ int main(void) {
             }
             break;
         }
-        if (lamp_on()) {
+        if (lamp_on() || yse_glow_busy()) {
             if (ready > 0) {
                 recv(sock, packet, sizeof packet, 0);
             }

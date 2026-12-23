@@ -222,3 +222,5 @@ class SttView(HomeAssistantView):
         if result.result != stt.SpeechResultState.SUCCESS:
             return self.json({"ok": False, "error": "stt"})
         return self.json({"ok": True, "text": result.text or ""})
+
+

@@ -3,6 +3,7 @@
 # Для колонки это обычный адрес нейросети: POST /v1/chat/completions.
 # Браузер — Chromium с постоянным профилем. В Google входят один раз через VNC.
 
+import html
 import json
 import os
 import queue
@@ -20,6 +21,9 @@ SHOT = os.environ.get("YSE_GOOGLE_AI_SHOT", "/storage/yse/google-ai/last.png")
 DISPLAY = os.environ.get("DISPLAY", ":99")
 VNC_PORT = int(os.environ.get("YSE_GOOGLE_AI_VNC", "5900"))
 WAIT_S = float(os.environ.get("YSE_GOOGLE_AI_WAIT", "26"))
+FOLLOW_S = float(os.environ.get("YSE_GOOGLE_AI_FOLLOW", "5"))
+PAGES = max(1, int(os.environ.get("YSE_GOOGLE_AI_PAGES", "4")))
+CONTEXT_TTL = 300
 
 jobs = queue.Queue()
 state = {"ready": False, "signed_in": False, "problem": "браузер ещё запускается", "vnc": ""}
@@ -33,7 +37,7 @@ def log(msg):
 def lan_ip():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.connect(("192.168.209.1", 1))
+        sock.connect(("192.0.2.1", 1))
         return sock.getsockname()[0]
     except OSError:
         return "127.0.0.1"
@@ -41,17 +45,64 @@ def lan_ip():
         sock.close()
 
 
+def xvfb_alive():
+    """Сокет в /tmp остаётся после остановки Xvfb, и новый браузер тогда стартует вслепую."""
+    want = DISPLAY.encode()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            cmd = open("/proc/%s/cmdline" % name, "rb").read().replace(b"\x00", b" ")
+        except OSError:
+            continue
+        if cmd.startswith(b"Xvfb ") and want in cmd.split():
+            return True
+    return False
+
+
+def drop_stale_lock():
+    """Файл блокировки дисплея переживает контейнер, а номер процесса в нём уже занят другим."""
+    path = "/tmp/.X%s-lock" % DISPLAY.lstrip(":")
+    if not os.path.exists(path):
+        return
+    try:
+        pid = int(open(path, encoding="utf-8").read().strip())
+        cmd = open("/proc/%d/cmdline" % pid, "rb").read()
+    except (OSError, ValueError):
+        cmd = b""
+    if cmd.startswith(b"Xvfb"):
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def ensure_display():
     """Xvfb и VNC, чтобы в Google можно было войти с другого компьютера в сети."""
     os.environ["DISPLAY"] = DISPLAY
-    if not os.path.exists("/tmp/.X11-unix/X" + DISPLAY.lstrip(":")):
+    sock = "/tmp/.X11-unix/X" + DISPLAY.lstrip(":")
+    if not xvfb_alive():
+        drop_stale_lock()
+        if os.path.exists(sock):
+            try:
+                os.remove(sock)
+            except OSError:
+                pass
+        err = open("/tmp/yse-xvfb.err", "ab")
         subprocess.Popen(
             ["Xvfb", DISPLAY, "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(20):
-            if os.path.exists("/tmp/.X11-unix/X" + DISPLAY.lstrip(":")):
+            stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+        err.close()
+        for _ in range(30):
+            if os.path.exists(sock):
                 break
             time.sleep(0.1)
+        if not os.path.exists(sock):
+            try:
+                log("xvfb down %s" % open("/tmp/yse-xvfb.err", encoding="utf-8", errors="replace").read()[-200:])
+            except OSError:
+                log("xvfb down")
     ip = lan_ip()
     with state_lock:
         state["vnc"] = "%s:%d" % (ip, VNC_PORT)
@@ -66,7 +117,87 @@ def ensure_display():
 CHROME = {
     "режим ии", "все", "картинки", "видео", "новости", "ещё", "еще",
     "войти", "поиск", "поиск в google",
+    "показать все", "показать ещё", "показать еще",
+    "перейти к предыдущему запросу", "перейти к следующему запросу",
+    "хороший ответ", "плохой ответ", "поделиться", "скопировать", "источники",
+    "настройки", "чат",
 }
+
+
+_BUTTON = re.compile(r"перейти к (?:предыдущему|следующему) запросу", re.I)
+_SCRIPT = re.compile(
+    r"<\s*/?(?:script|style|noscript)\b|\bfunction\s*[\w$]*\s*\([^)]*\)\s*\{|"
+    r"\b(?:window|document|self)\s*[.\[]|(?:this\s*[.,]?\s*self|i[_\s-]*toggles|jsowner|jsaction|jscontroller)\b|"
+    r"\b(?:getAttribute|querySelector|getElementById|addEventListener)\s*\(|=>\s*\{", re.I)
+_UI = re.compile(
+    r"общее\s*\d+\s*файл|преобразование речи в текст|добавьте файлы,?\s*инструменты|"
+    r"микрофон\s*остановить|отправить\s*отправить|какой ответ лучше\?|ваш отзыв поможет|"
+    r"ответ а\s*ответ б|ответ [аб] лучше|благодарим за отзыв|что-то пошло не так|"
+    r"исходный запрос[:：]|задайте (?:ещё |еще )?вопрос(?:\s|$)|"
+    r"(?:^|(?<=[.!?…])\s+)(?:если (?:вам |тебе )?(?:интересно|хочется|нужно|хотите)|"
+    r"могу (?:ещ[её] |также )?(?:рассказать|подсказать|показать)|хотите (?:узнать|посмотреть)|"
+    r"похожие запросы|другие вопросы|источники\s*:)", re.I)
+
+
+def answer_body(text):
+    """Проверяется весь снимок до выдачи первого фрагмента, не отдельные токены SSE."""
+    text = html.unescape(text or "").replace("\u200b", "").replace("\u2060", "")
+    if _SCRIPT.search(text):
+        return ""
+    return _UI.split(text, maxsplit=1)[0].strip()
+
+
+def without_buttons(line):
+    return " ".join(_BUTTON.sub(" ", line or "").split())
+
+
+def chrome_line(line):
+    """Кнопки страницы Google, а не текст ответа. «Перейти к предыдущему запросу» — как раз такая."""
+    low = " ".join(without_buttons(line).lower().replace("ё", "е").split()).strip(" .…:\"'«»")
+    if not low:
+        return True
+    if low in CHROME or low in ("колонка", "вопрос", "ответ") or low.startswith("задайте вопрос") or low.startswith("перейти к "):
+        return True
+    if "исходный запрос" in low or "ответ в режиме ии" in low or low.startswith("режим ии"):
+        return True
+    return False
+
+
+def folded(text):
+    return " ".join((text or "").lower().replace("ё", "е").split())
+
+
+def drop_seen(text, before, earlier=()):
+    """Строка, которая уже была на странице, — это прошлая вкладка, не новый ответ."""
+    old = folded(before)
+    prior = {folded(item) for item in earlier if item}
+    kept = []
+    for raw in (text or "").splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        low = folded(line)
+        if old and low in old:
+            continue
+        if low in prior or any(len(low) > 12 and low in item for item in prior):
+            continue
+        if "по-русски" in low and ("коротко" in low or "предложен" in low) and len(low.split()) <= 8:
+            continue
+        if "что-то пошло не так" in low:
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def stale_answer(said, before):
+    """Старый ответ с той же вкладки, не новая реплика Google."""
+    a = folded(said)
+    b = folded(before)
+    if not a or not b:
+        return False
+    if a in b:
+        return True
+    return len(a) > 32 and a[:32] in b
 
 
 def reply_only(raw, query):
@@ -74,11 +205,8 @@ def reply_only(raw, query):
     needle = " ".join((query or "").split())[:48]
     lines = []
     for raw_line in (raw or "").splitlines():
-        line = " ".join(raw_line.split())
-        if not line:
-            continue
-        low = line.lower().strip(" .…")
-        if low in CHROME or low.startswith("задайте вопрос"):
+        line = without_buttons(raw_line)
+        if not line or chrome_line(line):
             continue
         if needle and needle[:24] in line:
             continue
@@ -88,40 +216,107 @@ def reply_only(raw, query):
     return "\n".join(lines).strip()
 
 
-def answer_after(raw, question, before=""):
+def substance(text, question):
+    """Текст ответа без кнопки, подписи «Колонка/Вопрос» и повтора самой фразы."""
+    low = " ".join(without_buttons(text).lower().replace("ё", "е").split())
+    asked = " ".join((question or "").lower().replace("ё", "е").split())
+    for mark in ("колонка", "вопрос", "ответ", asked):
+        if mark:
+            low = low.replace(mark, " ")
+    return " ".join(low.split())
+
+
+def _bare_words(text):
+    words = []
+    for word in " ".join(without_buttons(text).lower().replace("ё", "е").split()).split():
+        bare = word.strip("\"'«».,:;…—!?")
+        if bare:
+            words.append(bare)
+    return words
+
+
+def novel(text, prompt):
+    """Слова ответа, которых не было в отправленном запросе."""
+    if not prompt:
+        return " ".join(_bare_words(text))
+    src = set(_bare_words(prompt))
+    return " ".join(word for word in _bare_words(text) if word not in src)
+
+
+def fresh_text(tail, prompt):
+    """Убирает из страницы куски, которые мы сами только что туда отправили."""
+    parts = []
+    for raw in (tail or "").splitlines():
+        line = " ".join(raw.split()).strip()
+        if not line:
+            continue
+        if prompt and not novel(line, prompt):
+            continue
+        parts.append(line)
+    return "\n".join(parts).strip()
+
+
+def answer_after(raw, question, before="", prompt=""):
     """Текст после нового вопроса, которого не было на странице до отправки.
     Поле ввода внизу тоже содержит вопрос, но после него ответа нет — такое место пропускаем."""
     q = " ".join((question or "").split())
     if len(q) < 2:
         return ""
-    marks = [q] if len(q) <= 40 else [q, q[:40]]
+    marks = [q]
     for mark in marks:
         start = 0
         spots = []
         while True:
-            at = raw.find(mark, start)
+            at = raw.lower().find(mark.lower(), start)
             if at < 0:
                 break
             spots.append(at)
             start = at + len(mark)
         for at in reversed(spots):
-            tail = reply_only(raw[at + len(mark):].lstrip(" \n:.—…"), "")
-            if len(tail) > 15 and tail not in (before or ""):
+            tail = fresh_text(
+                drop_seen(reply_only(answer_body(raw[at + len(mark):].lstrip(" \n:.—…")), ""), before),
+                prompt)
+            fresh = novel(tail, prompt) if prompt else tail
+            if fresh and tail not in (before or ""):
                 return tail
         if spots:
             break
     return ""
 
 
+def stream_delta(said, emitted):
+    """Кусок до конца новой фразы. Незаконченное предложение не отдаём — колонка его не скажет."""
+    if not said:
+        return ""
+    extra = said[len(emitted):] if emitted and said.startswith(emitted) else (said if not emitted else "")
+    if not extra:
+        return ""
+    cut = -1
+    for i, ch in enumerate(extra):
+        if ch in ".!?…":
+            cut = i
+    if cut < 0:
+        return ""
+    return extra[:cut + 1]
+
+
 def spoken(text):
     """Текст для колонки: абзацы ответа, без меню-списка в конце и без ссылок."""
+    text = answer_body(text)
     lines = []
     bullets = []
     hit_bullet = False
     for raw in (text or "").splitlines():
-        line = " ".join(raw.split())
-        if not line or line in ("Режим ИИ", "Показать все", "Показать ещё", "Ещё"):
+        line = without_buttons(raw)
+        if not line or chrome_line(line):
             continue
+        low = line.lower().replace("ё", "е")
+        if low.startswith("выполняю поиск"):
+            line = re.sub(r"^выполняю поиск\s*", "", line, flags=re.I).strip()
+            if not line:
+                continue
+        if re.match(r"^(уточните|краткая сводка|регион\s*/|хотите узнать)", low):
+            break
         if line[:1] in "•-*·" or re.match(r"^\d+[.)]\s", line):
             hit_bullet = True
             bullets.append(re.sub(r"^[•\-*·]\s*|^\d+[.)]\s*", "", line))
@@ -129,14 +324,28 @@ def spoken(text):
         if hit_bullet:
             break
         lines.append(line)
+        # За завершённым абзацем Google рисует карточки источников и варианты продолжения.
+        if re.search(r"[.!?…][»”\"]?(?:\s*\[\d+\])?$", line):
+            break
     body = " ".join(lines) if lines else " ".join(bullets[:3])
-    body = re.sub(r"https?://\S+", " ", body)
+    body = re.sub(r"\[(?:Начало|Конец) выделения\]", " ", body, flags=re.I)
+    body = re.sub(r"https?://\S+|www\.\S+", " ", body, flags=re.I)
+    body = re.sub(r"\(\s*\d+[\d.,]*\s*миль[^)]*\)", " ", body)
     body = re.sub(r"\[\d+\]", " ", body)
+    body = re.sub(r"\s*[·•]\s*\S+(?:\s+\S+){0,2}\s*$", " ", body)
+    body = re.split(r"(?i)\s+(?:уточните|краткая сводка|регион\s*/)", body)[0]
     body = " ".join(body.split()).lstrip("\"'«»“” ")
     parts = [p for p in re.split(r"(?<=[.!?…])\s+", body) if p]
-    if len(parts) > 1 and parts[-1].rstrip().endswith("?"):
-        parts = parts[:-1]
-    return " ".join(parts[:2]).strip()
+    if len(parts) > 1 and not re.search(r"[.!…][»”\"]?$", parts[1]):
+        parts = parts[:1]
+    out = " ".join(parts[:2]).strip()
+    if len(out) > 280:
+        cut = out[:280]
+        sp = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "), cut.rfind(", "))
+        if sp > 80:
+            cut = cut[:sp + 1]
+        out = cut.strip()
+    return out
 
 
 def pack_query(messages):
@@ -193,6 +402,7 @@ class Chat:
         self.play = None
         self.ctx = None
         self.page = None
+        self.slots = []
         self.sent = []
         self.last_text = ""
 
@@ -210,10 +420,23 @@ class Chat:
             ignore_default_args=["--enable-automation"],
         )
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
-        self.page.goto("https://www.google.com/?hl=ru", wait_until="domcontentloaded", timeout=30000)
+        aim = "https://www.google.com/search?hl=ru&gl=ru&udm=50"
+        self.page.goto(aim, wait_until="domcontentloaded", timeout=30000)
         self.accept_cookies()
+        self.slots = [self._slot(self.page, 0)]
+        for n in range(1, PAGES):
+            try:
+                page = self.ctx.new_page()
+                page.goto(aim, wait_until="domcontentloaded", timeout=30000)
+                self.page = page
+                self.accept_cookies()
+                self.slots.append(self._slot(page, n))
+            except Exception as exc:
+                log("page %d %s" % (n, type(exc).__name__))
+                break
+        self.page = self.slots[0]["page"]
         self.refresh_state("")
-        log("browser ready signed_in=%s" % state["signed_in"])
+        log("browser ready signed_in=%s pages=%d" % (state["signed_in"], len(self.slots)))
 
     def signed_in(self):
         try:
@@ -261,7 +484,29 @@ class Chat:
                     || document.querySelector('main')
                     || document.querySelector('#rso')
                     || document.body;
-                return main.innerText || '';
+                // innerText у отсоединённого cloneNode эквивалентен textContent:
+                // он возвращает в том числе скрипты и скрытые панели.
+                const skip = 'script,style,noscript,template,svg,nav,aside,footer,form,input,' +
+                    'textarea,button,[hidden],[inert],[aria-hidden="true"],[contenteditable="true"],' +
+                    '[role="navigation"],[role="dialog"],[role="listbox"],[role="textbox"],[role="toolbar"],' +
+                    '[role="complementary"],[role="menu"],[role="option"],[role="tablist"]';
+                const lines = [];
+                const walk = node => {
+                    if (node.nodeType === Node.TEXT_NODE) {
+                        lines.push(node.nodeValue);
+                        return;
+                    }
+                    if (node.nodeType !== Node.ELEMENT_NODE || node.matches(skip)) return;
+                    const style = getComputedStyle(node);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return;
+                    if (node.matches('a[href]') && !node.closest('p,li') && (node.innerText || '').length < 80) return;
+                    const block = node.tagName === 'BR' || /^(block|flex|grid|list-item|table-row)$/.test(style.display);
+                    if (block) lines.push('\\n');
+                    node.childNodes.forEach(walk);
+                    if (block) lines.push('\\n');
+                };
+                walk(main);
+                return lines.join('').replace(/[ \\t]+/g, ' ').replace(/\\s*\\n\\s*/g, '\\n').trim();
             }""") or ""
         except Exception:
             return ""
@@ -272,38 +517,67 @@ class Chat:
         except Exception as exc:
             log("shot %s" % type(exc).__name__)
 
-    def wait_answer(self, question, before):
-        """Ждём, пока страница изменится и после нового вопроса появится устойчивый текст."""
-        deadline = time.time() + WAIT_S
+    def wait_answer(self, question, before, prompt="", emit=None, limit=None):
+        """Первую фразу отдаём сразу, как только на странице появилась точка. Дальше — пока текст не устоится."""
+        deadline = time.time() + (WAIT_S if limit is None else float(limit))
         last = ""
         stable = 0
+        emitted = ""
+        t0 = time.time()
         while time.time() < deadline:
             found = self.problem()
             if found:
                 self.shot()
-                return found, ""
+                return found, emitted
             self.accept_cookies()
             raw = self.extract()
             if raw == before:
-                time.sleep(0.4)
+                time.sleep(0.1)
                 continue
-            text = answer_after(raw, question, before)
+            text = answer_after(raw, question, before, prompt)
             if len(text) > 15:
+                said = spoken(text)
+                if not said or chrome_line(said) or stale_answer(said, before):
+                    time.sleep(0.1)
+                    continue
+                piece = stream_delta(said, emitted) if emit else ""
+                if piece:
+                    if not emitted:
+                        log("first %.1fs" % (time.time() - t0))
+                    emitted += piece
+                    emit(piece)
+                    parts = [p for p in re.split(r"(?<=[.!?…])\s+", emitted) if p]
+                    if len(parts) >= 2:
+                        return "", emitted
                 if text == last:
                     stable += 1
-                    if stable >= 3:
-                        return "", text
+                    if stable >= 2:
+                        said = spoken(text)
+                        rest = said[len(emitted):] if emitted and said.startswith(emitted) else (
+                            "" if emitted else said)
+                        if emit and rest:
+                            if not emitted:
+                                log("first %.1fs" % (time.time() - t0))
+                            emit(rest)
+                            emitted += rest
+                        return "", said or emitted or text
                 else:
                     last = text
                     stable = 0
             else:
                 last = ""
                 stable = 0
-            time.sleep(0.4)
+            time.sleep(0.1)
         self.shot()
-        return ("", last) if last else ("empty", "")
+        said = spoken(last) if last else emitted
+        rest = said[len(emitted):] if emitted and said.startswith(emitted) else (
+            "" if emitted else said)
+        if emit and rest:
+            emit(rest)
+            emitted += rest
+        return ("", emitted or said) if (emitted or said) else ("empty", "")
 
-    def type_follow(self, text):
+    def type_follow(self, text, slot=None):
         for finder in (
             lambda: self.page.get_by_placeholder("Задайте вопрос"),
             lambda: self.page.get_by_role("textbox", name="Задайте вопрос"),
@@ -311,8 +585,8 @@ class Chat:
         ):
             try:
                 box = finder().last
-                box.click(timeout=2000)
-                box.fill(text, timeout=2000)
+                box.click(timeout=800)
+                box.fill(text, timeout=800)
                 box.press("Enter")
                 return True
             except Exception:
@@ -333,44 +607,276 @@ class Chat:
             info["problem"] = type(exc).__name__
         return info
 
-    def search(self, packed, question):
+    def search(self, question, emit=None):
         before = self.extract()
-        url = "https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + urllib.parse.quote(packed)
+        url = "https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + urllib.parse.quote(question)
         log("search %s" % question[:80])
-        self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        self.page.goto(url, wait_until="commit", timeout=30000)
         self.accept_cookies()
-        return self.wait_answer(question, before)
+        return self.wait_answer(question, before, question, emit)
 
-    def ask(self, messages):
+    def ask(self, messages, emit=None):
         packed, question, users = pack_query(messages)
         if not packed:
-            return "Повторите вопрос."
+            msg = "Повторите вопрос."
+            if emit:
+                emit(msg)
+            return msg
         if self.page is None:
             self.start()
         found, text = "", ""
-        same = users[:-1] == self.sent and "udm=50" in (self.page.url or "")
-        if same:
-            before = self.extract()
-            if self.type_follow(question):
+        already = "udm=50" in (self.page.url or "")
+        typed = False
+        if already:
+            typed = self.type_follow(question)
+            if typed:
                 log("follow %s" % question[:80])
-                found, text = self.wait_answer(question, before)
-        if not text:
-            found, text = self.search(packed, question)
+                # Снимок после Enter: на странице ещё старый ответ, нового нет.
+                time.sleep(0.2)
+                before = self.extract()
+                found, text = self.wait_answer(question, before, question, emit, FOLLOW_S)
+        if not text and found not in ("captcha", "login"):
+            if typed:
+                log("follow empty, search")
+            found, text = self.search(question, emit)
         if found == "captcha":
             self.refresh_state("captcha")
-            return "Google просит проверку. Откройте экран сервера, порт %d." % VNC_PORT
+            msg = "Google просит проверку. Откройте экран сервера, порт %d." % VNC_PORT
+            if emit and not text:
+                emit(msg)
+            return msg
         if found == "login":
             self.refresh_state("login")
-            return "Нужно войти в Google. Экран сервера открыт на порту %d." % VNC_PORT
+            msg = "Нужно войти в Google. Экран сервера открыт на порту %d." % VNC_PORT
+            if emit and not text:
+                emit(msg)
+            return msg
         if not text:
             self.refresh_state(found or "empty")
-            return "Google ничего не ответил."
+            msg = "Google ничего не ответил."
+            if emit:
+                emit(msg)
+            return msg
         self.sent = users
         self.last_text = text
         self.refresh_state("")
         said = spoken(text)
         log("answer %s" % said[:120])
         return said or "Google ничего не ответил."
+
+
+    def _slot(self, page, n):
+        return {
+            "owner": None, "last_done": 0.0,
+            "page": page, "n": n, "job": None, "question": "", "users": [],
+            "before": "", "prompt": "", "deadline": 0.0, "mode": "",
+            "last": "", "stable": 0, "emitted": "", "t0": 0.0, "typed": False,
+            "previous": "",
+        }
+
+    def _bind(self, slot):
+        self.page = slot["page"]
+
+    def _free(self):
+        for slot in self.slots:
+            if slot["job"] is None:
+                return slot
+        return None
+
+    def _for_speaker(self, speaker):
+        if speaker:
+            for slot in self.slots:
+                if slot["owner"] == speaker:
+                    return slot
+        return min((s for s in self.slots if s["job"] is None),
+                   key=lambda s: s["last_done"], default=None)
+
+    def _emit(self, slot, piece):
+        job = slot["job"]
+        if piece and job is not None and job.get("stream"):
+            job["chunks"].put(piece)
+
+    def _close_job(self, slot, text):
+        job = slot["job"]
+        text = answer_body(text) or slot["emitted"] or "Google не вернул текст ответа."
+        slot["last_done"] = time.time()
+        slot["previous"] = slot["question"] if slot["last"] else ""
+        job["out"] = text
+        if job.get("stream"):
+            if slot["emitted"] and text.startswith(slot["emitted"]):
+                tail = text[len(slot["emitted"]):]
+                if tail:
+                    job["chunks"].put(tail)
+            elif not slot["emitted"] and text:
+                job["chunks"].put(text)
+            job["chunks"].put(None)
+        job["done"].set()
+        log("answer p%d chars=%d" % (slot["n"], len(text)))
+        slot["job"] = None
+        slot["mode"] = ""
+        slot["typed"] = False
+
+    def _begin_search(self, slot):
+        self._bind(slot)
+        question = slot["question"]
+        url = "https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + urllib.parse.quote(question)
+        log("search p%d" % slot["n"])
+        try:
+            self.page.goto(url, wait_until="commit", timeout=30000)
+        except Exception as exc:
+            log("goto %s" % type(exc).__name__)
+            self._fail(slot, "empty")
+            return
+        self.accept_cookies()
+        slot["before"] = ""
+        slot["prompt"] = question
+        slot["mode"] = "wait"
+        slot["typed"] = False
+        slot["deadline"] = time.time() + WAIT_S
+        slot["t0"] = time.time()
+        slot["last"] = ""
+        slot["stable"] = 0
+
+    def submit(self, job):
+        """False — все вкладки заняты, вопрос остаётся в очереди."""
+        if not self.slots:
+            job["out"] = "Нейросеть не отвечает."
+            if job.get("stream"):
+                job["chunks"].put(job["out"])
+                job["chunks"].put(None)
+            job["done"].set()
+            return True
+        if job.get("op") == "debug":
+            if self._free() is None:
+                return False
+            job["out"] = self.debug()
+            job["done"].set()
+            return True
+        slot = self._for_speaker(job.get("speaker") or "")
+        if slot is None or slot["job"] is not None:
+            return False
+        packed, question, users = pack_query(job["messages"])
+        if not packed:
+            job["out"] = "Повторите вопрос."
+            if job.get("stream"):
+                job["chunks"].put(job["out"])
+                job["chunks"].put(None)
+            job["done"].set()
+            return True
+        slot["job"] = job
+        slot["question"] = question
+        slot["users"] = users
+        slot["emitted"] = ""
+        slot["last"] = ""
+        slot["stable"] = 0
+        self._bind(slot)
+        speaker = job.get("speaker") or ""
+        follow = (speaker and speaker == slot["owner"] and len(users) > 1 and users[-2] == slot["previous"]
+                  and time.time() - slot["last_done"] < CONTEXT_TTL)
+        slot["owner"] = speaker
+        slot["before"] = self.extract() if follow else ""
+        if follow and "udm=50" in (self.page.url or "") and self.type_follow(question, slot):
+            log("follow p%d %s" % (slot["n"], speaker))
+            slot["mode"] = "settle"
+            slot["deadline"] = time.time() + 0.2
+            slot["typed"] = True
+            return True
+        self._begin_search(slot)
+        return True
+
+    def pump(self):
+        for slot in self.slots:
+            if slot["job"] is not None and slot["mode"]:
+                self._step(slot)
+
+    def _step(self, slot):
+        self._bind(slot)
+        try:
+            self.page.evaluate("1")
+        except Exception:
+            pass
+        if slot["job"] is None:
+            return
+        if slot["mode"] == "settle":
+            if time.time() < slot["deadline"]:
+                return
+            slot["prompt"] = slot["question"]
+            slot["mode"] = "wait"
+            slot["deadline"] = time.time() + FOLLOW_S
+            slot["t0"] = time.time()
+            slot["last"] = ""
+            slot["stable"] = 0
+        if slot["mode"] != "wait":
+            return
+        # Поток формируем только из видимого ответа. Сетевые блоки содержат также JS и интерфейс.
+        if time.time() > slot["deadline"]:
+            if slot["typed"] and not slot["emitted"] and not slot["last"]:
+                log("follow empty p%d, search" % slot["n"])
+                self._begin_search(slot)
+                return
+            said = spoken(slot["last"]) if slot["stable"] else slot["emitted"]
+            if said:
+                self.refresh_state("")
+                self._close_job(slot, said)
+            else:
+                self._fail(slot, "empty")
+            return
+        found = self.problem()
+        if found:
+            self.shot()
+            self._fail(slot, found)
+            return
+        self.accept_cookies()
+        raw = self.extract()
+        text = answer_after(raw, slot["question"], slot["before"], slot["prompt"])
+        if not text or raw == slot["before"]:
+            slot["last"] = ""
+            slot["stable"] = 0
+            return
+        said = spoken(text)
+        if not said or chrome_line(said) or stale_answer(said, slot["before"]):
+            slot["last"] = ""
+            slot["stable"] = 0
+            return
+        if text != slot["last"]:
+            slot["last"] = text
+            slot["stable"] = 0
+            return
+        if slot["emitted"] and not said.startswith(slot["emitted"]):
+            at = said.find(slot["emitted"].strip())
+            if 0 <= at <= 8:
+                slot["emitted"] = said[:at] + slot["emitted"].strip()
+        piece = stream_delta(said, slot["emitted"])
+        if piece:
+            if not slot["emitted"]:
+                log("first p%d %.1fs" % (slot["n"], time.time() - slot["t0"]))
+            slot["emitted"] += piece
+            self._emit(slot, piece)
+            parts = [p for p in re.split(r"(?<=[.!?…])\s+", slot["emitted"]) if p]
+            if len(parts) >= 2:
+                self.refresh_state("")
+                self._close_job(slot, slot["emitted"])
+                return
+        slot["stable"] += 1
+        if slot["stable"] >= (4 if said.endswith((".", "!", "?", "…")) else 10):
+            self.refresh_state("")
+            self._close_job(slot, said if said.startswith(slot["emitted"]) else slot["emitted"])
+
+    def _fail(self, slot, found):
+        if slot["emitted"]:
+            self.refresh_state("")
+            self._close_job(slot, slot["emitted"])
+            return
+        if found == "captcha":
+            self.refresh_state("captcha")
+            msg = "Google просит проверку. Откройте экран сервера, порт %d." % VNC_PORT
+        elif found == "login":
+            self.refresh_state("login")
+            msg = "Нужно войти в Google. Экран сервера открыт на порту %d." % VNC_PORT
+        else:
+            self.refresh_state(found or "empty")
+            msg = "Google ничего не ответил."
+        self._close_job(slot, msg)
 
 
 def worker():
@@ -381,21 +887,31 @@ def worker():
         log("browser fail %s" % exc)
         with state_lock:
             state["problem"] = "браузер не запустился"
+    pending = []
     while True:
-        job = jobs.get()
         try:
-            if job.get("op") == "debug":
-                job["out"] = chat.debug()
-            else:
-                job["out"] = chat.ask(job["messages"]) if chat.page is not None else "Нейросеть не отвечает."
+            chat.pump()
         except Exception as exc:
-            log("ask fail %s" % exc)
-            job["out"] = "Нейросеть не отвечает."
+            log("pump %s" % type(exc).__name__)
+        try:
+            while True:
+                pending.append(jobs.get_nowait())
+        except queue.Empty:
+            pass
+        still = []
+        for job in pending:
             try:
-                chat.shot()
-            except Exception:
-                pass
-        job["done"].set()
+                if not chat.submit(job):
+                    still.append(job)
+            except Exception as exc:
+                log("ask fail %s" % type(exc).__name__)
+                job["out"] = "Нейросеть не отвечает."
+                if job.get("stream"):
+                    job["chunks"].put(job["out"])
+                    job["chunks"].put(None)
+                job["done"].set()
+        pending = still
+        time.sleep(0.1)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -440,12 +956,56 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_json(400, {"error": "json"})
             return
-        job = {"messages": payload.get("messages") or [], "done": threading.Event(), "out": ""}
+        stream = bool(payload.get("stream"))
+        speaker = (self.headers.get("X-Yse-Base") or "").strip()
+        job = {
+            "speaker": speaker,
+            "messages": payload.get("messages") or [],
+            "done": threading.Event(),
+            "out": "",
+            "stream": stream,
+            "chunks": queue.Queue(),
+        }
         jobs.put(job)
+        if stream:
+            self.close_connection = True
+            self.protocol_version = "HTTP/1.0"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            while True:
+                try:
+                    item = job["chunks"].get(timeout=WAIT_S + 12)
+                except queue.Empty:
+                    item = "Google не успел ответить."
+                    self.wfile.write(self._sse_delta(item))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                if item is None:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                self.wfile.write(self._sse_delta(item))
+                self.wfile.flush()
+            return
         if not job["done"].wait(WAIT_S + 12):
             self.send_json(200, completion("Google не успел ответить."))
             return
         self.send_json(200, completion(job["out"]))
+
+    def _sse_delta(self, text):
+        payload = json.dumps({
+            "id": "chatcmpl-google-ai",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": text},
+                "finish_reason": None,
+            }],
+        }, ensure_ascii=False)
+        return ("data: %s\n\n" % payload).encode("utf-8")
 
 
 def completion(text):

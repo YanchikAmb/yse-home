@@ -40,6 +40,7 @@ typedef const char *(*text_fn)(Spotter *, Error **);
 typedef const char *(*msg_fn)(Error *);
 
 static volatile sig_atomic_t run = 1;
+static int hold_duck;
 
 static void on_stop(int signo) {
     (void)signo;
@@ -65,7 +66,7 @@ static void flash_only(void) {
             "bright=$(cat /data/opt/yandex-station/settings/ring.bright 2>/dev/null || echo 160); "
             "effect=$(cat /data/opt/yandex-station/settings/ring.effect 2>/dev/null || echo wave); "
             "case $effect in wave|breathe|spin|fill|spark|shift|comet|aurora|twinkle) ;; *) effect=wave ;; esac; "
-            "/data/opt/yandex-station/bin/glow \"$color\" 450 \"$effect\" \"$bright\" >/dev/null 2>&1 &") != 0) {
+            "/data/opt/yandex-station/bin/glow \"$color\" 900 \"$effect\" \"$bright\" >/dev/null 2>&1 &") != 0) {
         fflush(stderr);
     }
 }
@@ -145,10 +146,10 @@ static void music_hear(void) {
 }
 
 static void music_ctrl(const char *cmd) {
-    char line[260];
+    char line[280];
     char url[160];
     snprintf(line, sizeof line,
-             "wget -q -T 3 -O /dev/null --post-data='%s' %s",
+             "wget -q -T 2 -O /dev/null --post-data='%s' %s >/dev/null 2>&1 &",
              cmd, yse_url(url, sizeof url, YSE_MUSIC, "/v1/ctrl"));
     if (system(line) != 0) {
         fflush(stderr);
@@ -237,28 +238,38 @@ static void act_run(const char *word) {
         apply_percent(percent + 10);
         return;
     }
+    /* «Дизлайк» модель слышит в самой песне. «Дальше» и «назад» с этого уха
+       переключают трек, без слова пробуждения. */
+    if (same(word, "дизлайк")) {
+        return;
+    }
     if (same(word, "дальше") || same(word, "следующий")) {
+        hold_duck = 1;
         music_ctrl("next");
         player_cmd("next");
         return;
     }
     if (same(word, "назад")) {
+        hold_duck = 1;
         music_ctrl("prev");
         player_cmd("prev");
         return;
     }
     if (same(word, "играй") || same(word, "продолжи")) {
+        hold_duck = 0;
         music_ctrl("play");
         player_cmd("play");
         return;
     }
     if (same(word, "стоп") || same(word, "хватит")) {
+        hold_duck = 1;
         music_ctrl("stop");
         player_cmd("stop");
         stop_ringing();
         return;
     }
     if (same(word, "пауза")) {
+        hold_duck = 1;
         music_ctrl("pause");
         player_cmd("pause");
         stop_ringing();
@@ -266,11 +277,6 @@ static void act_run(const char *word) {
     }
     if (same(word, "лайк")) {
         music_mark("like");
-        flash_only();
-        return;
-    }
-    if (same(word, "дизлайк")) {
-        music_mark("dislike");
         flash_only();
     }
 }
@@ -293,14 +299,18 @@ static void act(const char *word) {
        приглушается, иначе при громкости выше половины слово до неё не доходит. */
     if (same(word, "<speech_started>")) {
         fprintf(stderr, "hear\n");
+        hold_duck = 0;
         music_duck("down");
         return;
     }
     if (same(word, "<speech_finished>") || same(word, "SIL")) {
-        music_duck("up");
+        if (!hold_duck) {
+            music_duck("up");
+        }
         return;
     }
     fprintf(stderr, "phrase %s\n", word);
+    flash_only();
     if (home_object(word)) {
         home_ask(word);
         return;
@@ -349,12 +359,12 @@ static const char *spotter_device(const char *model) {
     return spotter_name;
 }
 
-static Spotter *make_spotter(const char *model, const char *device) {
+static Spotter *make_spotter(const char *model, const char *device, int nch) {
     Error *err = NULL;
     Conf *conf;
     void *multi;
     Spotter *spot;
-    int types[1];
+    int types[2];
     conf = conf_read(model, &err);
     if (!conf) {
         fprintf(stderr, "модель %s: %s\n", model, (err && message) ? message(err) : "?");
@@ -372,9 +382,18 @@ static Spotter *make_spotter(const char *model, const char *device) {
         fprintf(stderr, "attach: %s\n", message ? message(err) : "?");
         return NULL;
     }
+    if (nch < 1) {
+        nch = 1;
+    }
+    if (nch > 2) {
+        nch = 2;
+    }
+    /* 0 — очищенный omni, 4 — сырой микрофон: по ним штатный контур
+       отсекает слово из самой песни. */
     types[0] = 0;
+    types[1] = 4;
     err = NULL;
-    spot = create(multi, 16000, 1, types, 1, 0, &err);
+    spot = create(multi, 16000, nch, types, 1, 0, &err);
     if (!spot) {
         fprintf(stderr, "create: %s\n", (err && message) ? message(err) : "?");
     }
@@ -398,7 +417,11 @@ static void wake_send(const char *text) {
         memset(&wake.to, 0, sizeof wake.to);
         wake.to.sin_family = AF_INET;
         wake.to.sin_port = htons((unsigned short)conf.base);
-        inet_pton(AF_INET, conf.ip, &wake.to.sin_addr);
+        if (conf.base < 1024 || inet_pton(AF_INET, conf.ip, &wake.to.sin_addr) != 1) {
+            close(wake.sock);
+            wake.sock = -1;
+            return;
+        }
     }
     if (wake.sock >= 0) {
         sendto(wake.sock, text, strlen(text), 0, (struct sockaddr *)&wake.to, sizeof wake.to);
@@ -463,7 +486,7 @@ static void wake_check(void) {
                     }
                 }
                 if (access(model, R_OK) == 0) {
-                    cache[slot] = make_spotter(model, spotter_device(model));
+                    cache[slot] = make_spotter(model, spotter_device(model), 1);
                 }
             }
             wake.spot = cache[slot];
@@ -524,12 +547,12 @@ static void wake_feed(const int16_t *chunk, int bytes) {
     }
 }
 
-static struct CleanRing *open_ring(void) {
+static struct CleanRing *open_ring(const char *path) {
     int fd;
     struct stat st;
     void *map;
     struct CleanRing *ring;
-    fd = open("/data/opt/yandex-station/clean.ring", O_RDONLY);
+    fd = open(path, O_RDONLY);
     if (fd < 0) {
         return NULL;
     }
@@ -555,7 +578,9 @@ int main(void) {
     Error *err = NULL;
     Spotter *spotter;
     struct CleanRing *ring = NULL;
+    struct CleanRing *mic = NULL;
     uint32_t read_pos = 0;
+    uint32_t mic_pos = 0;
     struct sigaction sa;
 
     memset(&sa, 0, sizeof sa);
@@ -590,14 +615,14 @@ int main(void) {
             fclose(name_file);
         }
     }
-    spotter = make_spotter("/system/vendor/quasar/spotter_models/command", spotter_name);
+    spotter = make_spotter("/system/vendor/quasar/spotter_models/command", spotter_name, 2);
     if (!spotter) {
         return 1;
     }
-    fprintf(stderr, "command listening\n");
+    fprintf(stderr, "command listening 2ch\n");
     fflush(stderr);
     while (run && !ring) {
-        ring = open_ring();
+        ring = open_ring("/data/opt/yandex-station/clean.ring");
         if (!ring) {
             usleep(200000);
         }
@@ -605,19 +630,32 @@ int main(void) {
     if (!ring) {
         return 0;
     }
+    mic = open_ring("/data/opt/yandex-station/mic.ring");
     __sync_synchronize();
     read_pos = ring->write_pos;
+    if (mic) {
+        mic_pos = mic->write_pos;
+        fprintf(stderr, "command raw mic\n");
+    } else {
+        fprintf(stderr, "command raw copy\n");
+    }
+    fflush(stderr);
     while (run) {
         uint32_t w;
         uint32_t avail;
         uint32_t i;
-        int16_t chunk[CHUNK];
+        int16_t clean[CHUNK];
+        int16_t stereo[CHUNK * 2];
         int ate;
+        uint32_t frames;
         w = ring->write_pos;
         __sync_synchronize();
         avail = w - read_pos;
         if (avail > CLEAN_CAP) {
             read_pos = w;
+            if (mic) {
+                mic_pos = mic->write_pos;
+            }
             usleep(20000);
             continue;
         }
@@ -625,22 +663,52 @@ int main(void) {
             usleep(20000);
             continue;
         }
+        if (mic) {
+            uint32_t mw = mic->write_pos;
+            uint32_t mavail = mw - mic_pos;
+            if (mavail > CLEAN_CAP) {
+                mic_pos = mw;
+                mavail = 0;
+            }
+            if (mavail < CHUNK) {
+                usleep(20000);
+                continue;
+            }
+        }
         for (i = 0; i < CHUNK; i++) {
-            chunk[i] = ring->pcm[(read_pos + i) & (CLEAN_CAP - 1u)];
+            int16_t raw;
+            int boosted;
+            clean[i] = ring->pcm[(read_pos + i) & (CLEAN_CAP - 1u)];
+            raw = mic ? mic->pcm[(mic_pos + i) & (CLEAN_CAP - 1u)] : clean[i];
+            boosted = (int)clean[i] * 2;
+            if (boosted > 32767) {
+                boosted = 32767;
+            } else if (boosted < -32768) {
+                boosted = -32768;
+            }
+            stereo[i * 2u] = (int16_t)boosted;
+            stereo[i * 2u + 1u] = raw;
         }
         err = NULL;
-        ate = submit(spotter, chunk, (int)sizeof chunk, &err);
+        ate = submit(spotter, stereo, (int)sizeof stereo, &err);
         if (err) {
             fprintf(stderr, "submit: %s\n", message ? message(err) : "?");
             break;
         }
-        if (ate <= 0 || ate > (int)sizeof chunk) {
-            ate = (int)sizeof chunk;
+        if (ate <= 0 || ate > (int)sizeof stereo) {
+            ate = (int)sizeof stereo;
         }
-        read_pos += (uint32_t)ate / 2u;
+        frames = (uint32_t)ate / 4u;
+        if (frames == 0 || frames > CHUNK) {
+            frames = CHUNK;
+        }
+        read_pos += frames;
+        if (mic) {
+            mic_pos += frames;
+        }
         wake_check();
         if (wake.spot) {
-            wake_feed(chunk, ate);
+            wake_feed(clean, (int)(frames * 2u));
         }
         for (;;) {
             int event;
@@ -669,5 +737,8 @@ int main(void) {
         }
     }
     munmap(ring, sizeof(struct CleanRing));
+    if (mic) {
+        munmap(mic, sizeof(struct CleanRing));
+    }
     return 0;
 }

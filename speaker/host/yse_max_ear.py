@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-SPEAKER = os.environ.get("YSE_SPEAKER", "192.168.209.114")
+SPEAKER = os.environ.get("YSE_SPEAKER", "")
 BASE = int(os.environ.get("YSE_PORT_WAKE", "18805"))
 RATE = 48000
 CH = 16
@@ -85,7 +85,10 @@ def phrase_loop(host: str, phrase_sock: list):
 
 
 def main() -> int:
-    host = os.environ.get("YSE_HOST", "192.168.209.50")
+    host = os.environ.get("YSE_HOST", "").strip()
+    if not host or not SPEAKER:
+        log("нет YSE_HOST или YSE_SPEAKER")
+        return 1
     prep_device()
     path = "/sdcard/yse_host_ear.wav"
     subprocess.run(

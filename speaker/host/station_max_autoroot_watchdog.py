@@ -41,7 +41,10 @@ def lock_dir() -> Path:
     return Path("/home/administrator/yse-stand/lock/bin")
 AUTH_PUB = os.environ.get("YSE_AUTOROOT_KEY", "/home/administrator/.ssh/secretary_backup.pub")
 MIN_UPTIME = int(os.environ.get("YSE_AUTOROOT_MIN_UP", "300"))
+MIN_UPTIME_ADB_ROOT = int(os.environ.get("YSE_AUTOROOT_MIN_UP_LITE", "120"))
 POLL = int(os.environ.get("YSE_AUTOROOT_POLL", "45"))
+BOOT_FB_DEVICE = "/data/yse/station_boot_fb.sh"
+BOOT_FB_HOST = "/storage/yse/app/station_max_boot_fb.sh"
 
 
 def refresh() -> str:
@@ -105,13 +108,80 @@ def uptime_sec() -> int:
 
 
 def rooted() -> bool:
-    out = adb_shell("test -f /dev/.yse_rooted && pgrep dropbear")
-    return "dropbear" in out or ".yse_rooted" in out
+    out = adb_shell("test -f /dev/.yse_rooted && echo MARKER")
+    if "MARKER" in out:
+        return True
+    out = adb_shell("ls -l /dev/graphics/fb4 2>/dev/null")
+    return bool(out and "u0_a" in out)
+
+
+def persistent_lite() -> bool:
+    out = adb_shell(
+        "getprop ro.debuggable; test -f /data/yse/persistent_lite.done && echo FLAG"
+    )
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if lines and lines[0] == "1":
+        return True
+    if "FLAG" in out:
+        return True
+    out2 = adb_shell(
+        "grep -q yse_persistent_root_lite /product/build.prop && echo LITE || echo no"
+    )
+    return "LITE" in out2
+
+
+def try_adb_root_boot(bid: str) -> bool:
+    """После lite-патча или /data/yse/persistent_lite.done: adb root + boot_fb."""
+    if not persistent_lite():
+        return False
+    adb_shell(
+        "getprop ro.debuggable | grep -q 1 || (setprop ro.debuggable 1; setprop ro.adb.secure 0; "
+        "setprop ctl.restart adbd)"
+    )
+    run("adb kill-server", timeout=15)
+    run("adb start-server", timeout=20)
+    if not connect():
+        return False
+    code, out = run(f"{ADB} root", timeout=25)
+    time.sleep(2)
+    if not connect():
+        return False
+    uid_out = adb_shell("id", timeout=15)
+    if "uid=0" not in uid_out:
+        print("adb_root_fail", (out + uid_out)[-200:], flush=True)
+        return False
+    host_fb = BOOT_FB_HOST if os.path.isfile(BOOT_FB_HOST) else ""
+    if host_fb:
+        run(f"cp {host_fb} /tmp/station_max_boot_fb.sh", timeout=10)
+        run(f"{ADB} push /tmp/station_max_boot_fb.sh {BOOT_FB_DEVICE}", timeout=30)
+    adb_shell(f"chmod 755 {BOOT_FB_DEVICE} 2>/dev/null; sh {BOOT_FB_DEVICE}", timeout=90)
+    tail = adb_shell("tail -n 4 /data/local/tmp/boot_fb.log 2>/dev/null; test -f /dev/.yse_rooted && echo MARKER_OK")
+    ok = "BOOT_FB_OK" in tail or "MARKER_OK" in tail or rooted()
+    print("adb_root_boot", tail[-400:], "ok", ok, flush=True)
+    if ok:
+        DONE_FILE.write_text(bid, encoding="utf-8")
+        ATTEMPT_FILE.write_text(bid, encoding="utf-8")
+    return ok
 
 
 def ssh_up() -> bool:
-    code, _ = run(f"nc -zv -w2 {IP} 2222", timeout=8)
-    return code == 0
+    import socket
+    sock = socket.socket()
+    sock.settimeout(2)
+    try:
+        return sock.connect_ex((IP, 2222)) == 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def ssh_works() -> bool:
+    """Порт 2222 сам по себе не рут: dropbear может слушать, а входа root ещё нет."""
+    if not ssh_up():
+        return False
+    code, out = run(f"/storage/yse/bin/yse-ssh {IP} id", timeout=20)
+    return code == 0 and "uid=0" in out
 
 
 def build_reader4() -> bool:
@@ -134,22 +204,39 @@ def push_prereqs() -> bool:
         run(f"{ADB} push {lock}/dropbearkey /data/local/tmp/dropbearkey", timeout=60)
     auth = AUTH_PUB
     run(f"test -f {auth} && {ADB} push {auth} /data/local/tmp/authorized_keys", timeout=30)
-    run("cp /storage/yse/app/station_max_as_payload.sh /tmp/as_payload.sh 2>/dev/null || true", timeout=10)
+    src = "/storage/yse/app/station_max_as_payload.sh"
+    if not os.path.isfile(src):
+        src = "/storage/yse/pkg/host/station_max_as_payload.sh"
+    run(f"cp {src} /tmp/as_payload.sh", timeout=10)
     code, _ = run(f"{ADB} push /tmp/as_payload.sh /data/local/tmp/as_payload.sh", timeout=30)
     if code != 0:
         return False
     adb_shell(
         "chmod 755 /data/local/tmp/as_payload.sh /data/local/tmp/dropbear /data/local/tmp/dropbearkey 2>/dev/null"
     )
-    if not build_reader4():
-        return False
-    code, _ = run(f"{ADB} push {ROOT_D}/src/reader4 /data/local/tmp/reader4", timeout=60)
-    return code == 0
+    # На стенде уже лежит собранный reader4. Сборка в контейнере — только по YSE_AUTOROOT_BUILD=1.
+    bundled = ROOT_D / "src" / "reader4"
+    if os.environ.get("YSE_AUTOROOT_BUILD", "").strip() == "1":
+        if build_reader4() and bundled.is_file():
+            code, _ = run(f"{ADB} push {bundled} /data/local/tmp/reader4", timeout=60)
+            return code == 0
+    elif bundled.is_file():
+        code, _ = run(f"{ADB} push {bundled} /data/local/tmp/reader4", timeout=60)
+        if code == 0:
+            print("reader4 push bundled", flush=True)
+            return True
+    have = adb_shell("test -x /data/local/tmp/reader4 && echo HAVE")
+    if "HAVE" in have:
+        print("reader4 keep device binary", flush=True)
+        return True
+    print("reader4_missing", flush=True)
+    return False
 
 
-def run_reader4_once() -> bool:
+def run_reader4_once(bid: str) -> bool:
     if not push_prereqs():
         return False
+    ATTEMPT_FILE.write_text(bid, encoding="utf-8")
     # adbd рвёт связь под нагрузкой. Если держать reader4 в этом shell, обрыв
     # убивает процесс посреди ядра. Запуск отдельно, потом только читаем журнал.
     adb_shell(
@@ -176,21 +263,46 @@ def run_reader4_once() -> bool:
             break
         if not alive and "STARTED" not in out and len(out.strip()) > 80 and "PGD_RESTORED" not in out:
             break
-    out = adb_shell("grep -E AUTOROOT_PAYLOAD_OK|dropbear /data/local/tmp/r4_autoroot.log; test -f /dev/.yse_rooted && echo MARKER_OK")
-    ok = "AUTOROOT_PAYLOAD_OK" in out or "MARKER_OK" in out
-    if ssh_up():
-        key = "/home/administrator/.ssh/secretary_backup"
-        _, ssh_out = run(
-            f'ssh -i {key} -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 '
-            f'-p 2222 root@{IP} "id; test -f /dev/.yse_rooted && echo SSH_ROOTED"',
-            timeout=15,
-        )
-        ok = ok or "uid=0" in ssh_out
-    print("reader4_result", out[-500:], "ssh_up", ssh_up())
-    return ok or rooted()
+    out = adb_shell(
+        "grep -E 'AUTOROOT_PAYLOAD_OK|DROPBEAR_FAIL|passwd_root' /data/local/tmp/r4_autoroot.log /data/local/tmp/autoroot_payload.log 2>/dev/null; "
+        "test -f /dev/.yse_rooted && echo MARKER_OK"
+    )
+    ok = False
+    if "passwd_root=1" in out or "passwd_mount=1" in out:
+        ok = True
+    if ssh_works():
+        ok = True
+    elif "AUTOROOT_PAYLOAD_OK" in out and ssh_up():
+        print("reader4_dropbear_no_login", flush=True)
+    print("reader4_result", out[-500:], "ssh_ok", ssh_works())
+    return ok
+
+
+def exploit_ran_this_boot() -> bool:
+    """Журнал reader4 новее загрузки. Повтор в той же загрузке гасит экран."""
+    out = adb_shell(
+        "f=/data/local/tmp/r4_autoroot.log; "
+        "if [ -f \"$f\" ]; then echo $(( $(date +%s) - $(stat -c %Y \"$f\") )); else echo missing; fi"
+    )
+    line = ""
+    for part in out.splitlines():
+        part = part.strip()
+        if part.isdigit() or part == "missing":
+            line = part
+    if line == "missing" or not line.isdigit():
+        return False
+    return int(line) < uptime_sec() + 30
 
 
 def maybe_run_for_boot(bid: str) -> None:
+    # Готово только если вход root по SSH реально работает. Открытый порт — не рут.
+    if ssh_works():
+        print("autoroot ssh ok, skip", flush=True)
+        if not DONE_FILE.is_file():
+            DONE_FILE.write_text(bid, encoding="utf-8")
+        return
+    if ssh_up():
+        print("autoroot port_open_no_login", flush=True)
     prev = BOOT_ID_FILE.read_text(encoding="utf-8").strip() if BOOT_ID_FILE.is_file() else ""
     done = DONE_FILE.read_text(encoding="utf-8").strip() if DONE_FILE.is_file() else ""
     attempted = ATTEMPT_FILE.read_text(encoding="utf-8").strip() if ATTEMPT_FILE.is_file() else ""
@@ -199,19 +311,86 @@ def maybe_run_for_boot(bid: str) -> None:
         for f in (DONE_FILE, ATTEMPT_FILE):
             if f.is_file():
                 f.unlink()
-    if bid == done and rooted() and ssh_up():
+    if bid == done and ssh_works():
         return
     u = uptime_sec()
-    if u < MIN_UPTIME:
+    min_up = MIN_UPTIME_ADB_ROOT if persistent_lite() else MIN_UPTIME
+    if u < min_up:
         return
-    if bid == attempted:
+    if bid == done and rooted():
         return
+    if persistent_lite():
+        print("autoroot uptime=%s — adb root path" % u, flush=True)
+        if try_adb_root_boot(bid):
+            return
     if bid == done:
         return
-    print(f"autoroot boot_id={bid} uptime={u} — reader4 once")
-    ATTEMPT_FILE.write_text(bid, encoding="utf-8")
-    if run_reader4_once():
+    # Попытка без эксплоита (старый журнал, SSH нет) не занимает загрузку.
+    # Повтор, если reader4 в этой загрузке уже отработал, гасит экран.
+    if bid == attempted and exploit_ran_this_boot():
+        return
+    if u < MIN_UPTIME:
+        return
+    print("autoroot uptime=%s — reader4 once" % u, flush=True)
+    run_reader4_once(bid)
+    if ssh_works():
         DONE_FILE.write_text(bid, encoding="utf-8")
+
+
+RING_SH = """#!/system/bin/sh
+trap '' HUP
+# media volume поднимает Java на каждый щелчок (~0,7 с) и на это время кольцо глухое,
+# поэтому полный поворот почти ничего не менял. Страница колонки отвечает за ~0,02 с.
+# Шаг 10 из 100: короткий поворот, не несколько оборотов.
+STEP=10
+vol_of() {
+  sed -n 's/.*"volume":\\([0-9][0-9]*\\).*/\\1/p'
+}
+while true; do
+  line=$(getevent -l -c 1 /dev/input/event2 2>/dev/null) || {
+    usleep 200000
+    continue
+  }
+  case "$line" in
+    *KEY_PAGEUP*DOWN*|*KEY_PAGEUP*REPEAT*|*KEY_PAGEUP*00000001*|*KEY_PAGEUP*00000002*|*0068*00000001*|*0068*00000002*)
+      step=$STEP ;;
+    *KEY_PAGEDOWN*DOWN*|*KEY_PAGEDOWN*REPEAT*|*KEY_PAGEDOWN*00000001*|*KEY_PAGEDOWN*00000002*|*006d*00000001*|*006d*00000002*)
+      step=$((-STEP)) ;;
+    *)
+      continue ;;
+  esac
+  vol=$(wget -q -O - http://127.0.0.1:18080/api/volume 2>/dev/null | vol_of)
+  if [ -z "$vol" ]; then
+    vol=$(media volume --stream 3 --get 2>/dev/null | sed -n 's/.*volume is \\([0-9][0-9]*\\).*/\\1/p')
+  fi
+  [ -n "$vol" ] || continue
+  next=$((vol + step))
+  if [ "$next" -lt 0 ]; then next=0; fi
+  if [ "$next" -gt 100 ]; then next=100; fi
+  if ! wget -q -O /dev/null --post-data="$next" http://127.0.0.1:18080/api/volume 2>/dev/null; then
+    media volume --stream 3 --set "$next" >/dev/null 2>&1
+  fi
+done
+"""
+
+
+def ensure_ring() -> None:
+    """Кольцо крутит громкость. Читатель эксплоита до службы звука не достучится."""
+    out = adb_shell("ps -A -o ARGS | grep yse-ring-adb.sh | grep -v grep")
+    if "yse-ring-adb.sh" in out:
+        return
+    local = STATE_DIR / "yse-ring-adb.sh"
+    local.write_text(RING_SH.replace("\r\n", "\n").replace("\r", ""), encoding="utf-8", newline="\n")
+    code, pushed = run(f"{ADB} push {local} /data/local/tmp/yse-ring-adb.sh", timeout=20)
+    if code != 0:
+        print("ring push fail", pushed[-200:], flush=True)
+        return
+    started = adb_shell(
+        "chmod 755 /data/local/tmp/yse-ring-adb.sh; "
+        "toybox setsid sh /data/local/tmp/yse-ring-adb.sh </dev/null >/data/local/tmp/yse-ring-adb.log 2>&1 & "
+        "echo RING_STARTED"
+    )
+    print("ring", started.strip()[-80:], flush=True)
 
 
 def main() -> None:
@@ -222,6 +401,7 @@ def main() -> None:
             if not IP:
                 print("adb_not_ready")
             elif connect():
+                ensure_ring()
                 bid = boot_id()
                 if bid:
                     maybe_run_for_boot(bid)

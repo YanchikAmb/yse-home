@@ -2500,10 +2500,13 @@ static int wget_run(const char *cmd, char *out, size_t cap) {
     return 0;
 }
 
-static int wget_body(const char *url, const char *post, char *out, size_t cap) {
+static int wget_timed(const char *url, const char *post, char *out, size_t cap, int seconds) {
     char cmd[1600];
     char safe[1100];
     safe[0] = 0;
+    if (seconds < 1) {
+        seconds = 1;
+    }
     if (post) {
         size_t o = 0;
         size_t i;
@@ -2514,11 +2517,15 @@ static int wget_body(const char *url, const char *post, char *out, size_t cap) {
             safe[o++] = post[i];
         }
         safe[o] = 0;
-        snprintf(cmd, sizeof cmd, "wget -q -T 12 -O - --post-data='%s' '%s'", safe, url);
+        snprintf(cmd, sizeof cmd, "wget -q -T %d -O - --post-data='%s' '%s'", seconds, safe, url);
     } else {
-        snprintf(cmd, sizeof cmd, "wget -q -T 12 -O - '%s'", url);
+        snprintf(cmd, sizeof cmd, "wget -q -T %d -O - '%s'", seconds, url);
     }
     return wget_run(cmd, out, cap);
+}
+
+static int wget_body(const char *url, const char *post, char *out, size_t cap) {
+    return wget_timed(url, post, out, cap, 12);
 }
 
 static int wget_slow(const char *url, const char *post, char *out, size_t cap) {
@@ -3255,7 +3262,7 @@ static void handle(int fd, char *req, size_t head_len, const char *body, size_t 
             send_json(fd, 400, "Bad Request", "{\"error\":\"body\"}");
             return;
         }
-        if (wget_body(yse_url(turl, sizeof turl, YSE_TALK, "/v1/message"), post ? body : NULL, raw, sizeof raw) != 0
+        if (wget_timed(yse_url(turl, sizeof turl, YSE_TALK, "/v1/message"), post ? body : NULL, raw, sizeof raw, post ? 200 : 12) != 0
             || raw[0] != '{') {
             send_json(fd, 502, "Bad Gateway", "{\"error\":\"talk\"}");
             return;
