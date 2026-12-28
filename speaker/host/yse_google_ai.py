@@ -328,12 +328,26 @@ def stream_delta(said, emitted):
     return complete_text(said)[len(emitted or ""):]
 
 
+def incomplete_line(line):
+    """Строка без конца предложения. Незакрытая скобка и сокращение — ещё не конец фразы."""
+    if any(True for _ in sentence_ends(line)):
+        return False
+    if line.count("(") > line.count(")"):
+        return False
+    if _ABBREVIATION.search(line):
+        return False
+    return True
+
+
 def spoken(text):
     """Текст для колонки: абзацы ответа, без меню-списка в конце и без ссылок."""
+    # Google рвёт фразу маркерами выделения вокруг числа. Их нужно снять до разбора строк.
+    text = re.sub(r"\s*\[(?:Начало|Конец) выделения\]\s*", " ", text or "", flags=re.I)
     text = answer_body(text)
     lines = []
     bullets = []
     hit_bullet = False
+    raw_lines = []
     for raw in (text or "").splitlines():
         line = without_buttons(raw)
         if not line or chrome_line(line):
@@ -343,6 +357,9 @@ def spoken(text):
             line = re.sub(r"^выполняю поиск\s*", "", line, flags=re.I).strip()
             if not line:
                 continue
+        raw_lines.append(line)
+    for index, line in enumerate(raw_lines):
+        low = line.lower().replace("ё", "е")
         if re.match(r"^(краткая сводка|регион\s*/|хотите узнать)", low):
             break
         if line[:1] in "•-*·" or re.match(r"^\d+[.)]\s", line):
@@ -351,33 +368,45 @@ def spoken(text):
             continue
         if hit_bullet:
             break
+        nxt = raw_lines[index + 1] if index + 1 < len(raw_lines) else ""
+        if incomplete_line(line) and nxt and not nxt[:1].islower() and not incomplete_line(nxt):
+            continue
+        if incomplete_line(line) and nxt and incomplete_line(nxt) and not nxt[:1].islower():
+            continue
         lines.append(line)
         # За завершённым абзацем Google рисует карточки источников и варианты продолжения.
         paragraph = re.sub(r"\s*\[\d+\]$", "", " ".join(lines))
         if any(end.end() == len(paragraph) for end in sentence_ends(paragraph)):
             break
     body = " ".join(lines) if lines else " ".join(bullets[:3])
-    body = re.sub(r"\[(?:Начало|Конец) выделения\]", " ", body, flags=re.I)
     body = re.sub(r"https?://\S+|www\.\S+", " ", body, flags=re.I)
     body = re.sub(r"\(\s*\d+[\d.,]*\s*миль[^)]*\)", " ", body)
     body = re.sub(r"\[\d+\]", " ", body)
     body = re.sub(r"\s*[·•]\s*\S+(?:\s+\S+){0,2}\s*$", " ", body)
     body = re.split(r"(?i)(?<=[.!?])\s+уточните|\s+(?:краткая сводка|регион\s*/)", body)[0]
     body = " ".join(body.split()).lstrip("\"'«»“” ")
+    body = re.sub(r"\s+([,.;:!?])", r"\1", body)
     return complete_text(body)
 
 
-def pack_query(messages, include_history=True):
-    """Только реплики текущего запроса. Системные инструкции остаются локально."""
+def pack_query(messages, include_history=True, include_system=True):
+    """Реплики текущего запроса. Характер кладётся только когда открывается новый чат."""
+    system = ""
     turns = []
     for item in messages or []:
         if not isinstance(item, dict):
             continue
         role = item.get("role")
-        if role not in ("user", "assistant") or not isinstance(item.get("content"), str):
+        if not isinstance(item.get("content"), str):
             continue
         content = " ".join(item["content"].split())
         if not content:
+            continue
+        if role == "system":
+            if include_system:
+                system = content[:3500]
+            continue
+        if role not in ("user", "assistant"):
             continue
         if role == "user":
             turns.append(("user", content[:400]))
@@ -387,7 +416,8 @@ def pack_query(messages, include_history=True):
         return "", "", []
     last = turns.pop()[1]
     if not include_history:
-        return last, last, [last]
+        packed = ("%s Вопрос: %s" % (system, last)) if system else last
+        return packed, last, [last]
     history = []
     while len(turns) >= 2 and len(history) < 2:
         if turns[-2][0] != "user" or turns[-1][0] != "assistant":
@@ -395,11 +425,13 @@ def pack_query(messages, include_history=True):
         history.insert(0, (turns[-2][1], turns[-1][1]))
         del turns[-2:]
     users = [user for user, _ in history] + [last]
-    if not history:
-        return last, last, users
-    bits = " ".join("Человек: %s Колонка: %s" % pair for pair in history)
-    packed = ("Ответь по-русски, коротко, двумя предложениями, без списков. "
-              "Учти разговор. %s Вопрос: %s" % (bits, last))
+    if history:
+        bits = " ".join("Человек: %s Колонка: %s" % pair for pair in history)
+        body = ("Ответь по-русски, коротко, двумя предложениями, без списков. "
+                "Учти разговор. %s Вопрос: %s" % (bits, last))
+    else:
+        body = last
+    packed = ("%s %s" % (system, body)).strip() if system else body
     return packed, last, users
 
 
@@ -582,7 +614,7 @@ class Chat:
             emitted += rest
         return ("", emitted or said) if (emitted or said) else ("empty", "")
 
-    def type_follow(self, text, slot=None):
+    def type_follow(self, text, slot=None, timeout=800):
         for finder in (
             lambda: self.page.get_by_placeholder("Задайте вопрос"),
             lambda: self.page.get_by_role("textbox", name="Задайте вопрос"),
@@ -590,8 +622,8 @@ class Chat:
         ):
             try:
                 box = finder().last
-                box.click(timeout=800)
-                box.fill(text, timeout=800)
+                box.click(timeout=timeout)
+                box.fill(text, timeout=timeout)
                 box.press("Enter")
                 return True
             except Exception:
@@ -614,10 +646,18 @@ class Chat:
 
     def search(self, question, emit=None):
         before = self.extract()
-        url = "https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + urllib.parse.quote(question)
+        quoted = urllib.parse.quote(question)
         log("search %s" % question[:80])
-        self.page.goto(url, wait_until="commit", timeout=30000)
-        self.accept_cookies()
+        if len(quoted) > 1800:
+            self.page.goto("https://www.google.com/search?hl=ru&gl=ru&udm=50",
+                           wait_until="domcontentloaded", timeout=30000)
+            self.accept_cookies()
+            if not self.type_follow(question, timeout=5000):
+                return "empty", ""
+        else:
+            self.page.goto("https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + quoted,
+                           wait_until="commit", timeout=30000)
+            self.accept_cookies()
         return self.wait_answer(question, before, question, emit)
 
     def ask(self, messages, emit=None):
@@ -643,7 +683,7 @@ class Chat:
         if not text and found not in ("captcha", "login"):
             if typed:
                 log("follow empty, search")
-            found, text = self.search(question, emit)
+            found, text = self.search(packed, emit)
         if found == "captcha":
             self.refresh_state("captcha")
             msg = "Google просит проверку. Откройте экран сервера, порт %d." % VNC_PORT
@@ -674,7 +714,7 @@ class Chat:
         return {
             "owner": None, "last_done": 0.0,
             "page": page, "n": n, "job": None, "question": "", "users": [],
-            "before": "", "prompt": "", "deadline": 0.0, "mode": "",
+            "before": "", "prompt": "", "packed": "", "deadline": 0.0, "mode": "",
             "last": "", "stable": 0, "emitted": "", "t0": 0.0, "typed": False,
             "previous": "",
         }
@@ -723,17 +763,28 @@ class Chat:
 
     def _begin_search(self, slot):
         self._bind(slot)
-        url = "https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + urllib.parse.quote(slot["prompt"])
+        prompt = slot["prompt"]
+        quoted = urllib.parse.quote(prompt)
         log("search p%d" % slot["n"])
         try:
-            self.page.goto(url, wait_until="commit", timeout=30000)
+            if len(quoted) > 1800:
+                self.page.goto("https://www.google.com/search?hl=ru&gl=ru&udm=50",
+                               wait_until="domcontentloaded", timeout=30000)
+                self.accept_cookies()
+                if not self.type_follow(prompt, slot, timeout=5000):
+                    self._fail(slot, "empty")
+                    return
+                slot["typed"] = True
+            else:
+                self.page.goto("https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + quoted,
+                               wait_until="commit", timeout=30000)
+                slot["typed"] = False
         except Exception as exc:
             log("goto %s" % type(exc).__name__)
             self._fail(slot, "empty")
             return
         self.accept_cookies()
         slot["mode"] = "wait"
-        slot["typed"] = False
         slot["deadline"] = time.time() + WAIT_S
         slot["t0"] = time.time()
         slot["last"] = ""
@@ -768,20 +819,22 @@ class Chat:
             return True
         slot["job"] = job
         slot["question"] = question
-        # В живой диалог вводим только вопрос. Для нового поиска и повтора
-        # храним контекст из этого задания, не из предыдущего владельца вкладки.
+        # Новый чат получает характер. Продолжение того же чата — только вопрос.
+        slot["packed"] = packed
         slot["prompt"] = packed
         slot["users"] = users
         slot["emitted"] = ""
         slot["last"] = ""
         slot["stable"] = 0
         self._bind(slot)
-        follow = (speaker and speaker == slot["owner"] and len(users) > 1 and users[-2] == slot["previous"]
+        follow = (speaker and speaker == slot["owner"] and slot["last_done"]
                   and time.time() - slot["last_done"] < CONTEXT_TTL)
         slot["before"] = self.extract() if slot["last_done"] else ""
         slot["owner"] = speaker
         if follow and "udm=50" in (self.page.url or "") and self.type_follow(question, slot):
             log("follow p%d %s" % (slot["n"], speaker))
+            # На странице теперь только вопрос. Разбор ответа не должен вычитать характер.
+            slot["prompt"] = question
             slot["mode"] = "settle"
             slot["deadline"] = time.time() + 0.2
             slot["typed"] = True
@@ -816,6 +869,7 @@ class Chat:
         if time.time() > slot["deadline"]:
             if slot["typed"] and not slot["emitted"] and not slot["last"]:
                 log("follow empty p%d, search" % slot["n"])
+                slot["prompt"] = slot["packed"] or slot["prompt"]
                 self._begin_search(slot)
                 return
             said = spoken(slot["last"]) if slot["stable"] else slot["emitted"]

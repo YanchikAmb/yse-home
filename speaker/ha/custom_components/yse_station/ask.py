@@ -7,6 +7,7 @@ from homeassistant.components import conversation
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er, intent
+from homeassistant.helpers.event import async_call_later
 
 from .const import CONF_TOKEN, DOMAIN
 
@@ -132,16 +133,18 @@ class AskView(HomeAssistantView):
             data = await request.json()
         except ValueError:
             return self.json({"error": "json"}, status_code=400)
+        language = str(data.get("language") or "ru")
+        device = dr.async_get(self.hass).async_get_device(identifiers={(DOMAIN, entry.entry_id)})
+        if data.get("intent"):
+            return await self.handle_intent(data, device, language)
         text = str(data.get("text") or "").strip()[:400]
         if not text:
             return self.json({"error": "text"}, status_code=400)
-        language = str(data.get("language") or "ru")
         agent_id = conversation.HOME_ASSISTANT_AGENT
         if data.get("agent") == "default":
             from homeassistant.components.assist_pipeline import async_get_pipeline
 
             agent_id = async_get_pipeline(self.hass).conversation_engine or agent_id
-        device = dr.async_get(self.hass).async_get_device(identifiers={(DOMAIN, entry.entry_id)})
         last = self.talks.get(entry.entry_id)
         talk_id = last[0] if last and time.monotonic() - last[1] < KEEP_SECONDS else None
         result = await conversation.async_converse(
@@ -176,10 +179,111 @@ class AskView(HomeAssistantView):
             speech = raw_speech or ""
         if home:
             return self.json({"matched": True, "speech": speech})
+        delayed = bool(re.search(r"\bчерез\b", text.lower().replace("ё", "е")))
+        # Отложенный срок исполняет только Assist: иначе устройство включится сразу.
+        if data.get("assist_only") or delayed:
+            return self.json({"matched": False, "speech": speech})
         named = await self.named_home(text)
         if named is not None:
             return self.json(named)
         return self.json({"matched": False, "speech": speech})
+
+    async def handle_intent(self, data, device, language):
+        """Сервер уже разобрал фразу: Assist получает intent и слоты каталога."""
+        intent_type = str(data.get("intent") or "")
+        if intent_type not in (
+            "HassTurnOn", "HassTurnOff", "HassLightSet", "HassSetPosition",
+            "HassOpenCover", "HassCloseCover",
+        ):
+            return self.json({"error": "intent"}, status_code=400)
+        slots = data.get("slots") if isinstance(data.get("slots"), dict) else {}
+        delay = data.get("delay") or 0
+        try:
+            delay = int(delay)
+        except (TypeError, ValueError):
+            return self.json({"error": "delay"}, status_code=400)
+        if delay < 0 or delay > 48 * 3600:
+            return self.json({"error": "delay"}, status_code=400)
+        if delay:
+            if not self.targets_ready(slots):
+                return self.json({"matched": False, "speech": ""})
+
+            async def later(_now):
+                try:
+                    await self.run_intent(intent_type, slots, device, language)
+                except Exception:
+                    return
+
+            async_call_later(self.hass, delay, later)
+            return self.json({"matched": True, "speech": ""})
+        return self.json(await self.run_intent(intent_type, slots, device, language))
+
+    def targets_ready(self, slots):
+        """Отложенную команду ставим только если Assist сейчас видит цель."""
+        def value(key):
+            item = slots.get(key) if isinstance(slots.get(key), dict) else {}
+            return item.get("value")
+
+        domain = value("domain")
+        if isinstance(domain, str):
+            domains = {domain}
+        elif domain:
+            domains = set(domain)
+        else:
+            domains = None
+        constraints = intent.MatchTargetsConstraints(
+            name=value("name"),
+            area_name=value("area"),
+            domains=domains,
+            assistant="conversation",
+        )
+        if not constraints.has_constraints:
+            return False
+        return intent.async_match_targets(self.hass, constraints).is_match
+
+    async def run_intent(self, intent_type, slots, device, language):
+        try:
+            response = await intent.async_handle(
+                self.hass,
+                DOMAIN,
+                intent_type,
+                slots,
+                context=Context(),
+                language=language,
+                assistant="conversation",
+                device_id=device.id if device else None,
+            )
+        except intent.MatchFailedError:
+            return {"matched": False, "speech": ""}
+        except (intent.UnknownIntent, intent.InvalidSlotInfo) as exc:
+            return {"matched": False, "speech": str(exc)}
+        except intent.IntentHandleError as exc:
+            code = getattr(exc, "code", None) or getattr(exc, "error_code", None)
+            matched = code not in (
+                intent.IntentResponseErrorCode.NO_INTENT_MATCH,
+                intent.IntentResponseErrorCode.NO_VALID_TARGETS,
+            ) if code else False
+            return {"matched": matched, "speech": str(exc)}
+        except intent.IntentError as exc:
+            return {"matched": False, "speech": str(exc)}
+        except Exception as exc:
+            return {"matched": False, "speech": str(exc)}
+        home = response.response_type in (
+            intent.IntentResponseType.ACTION_DONE,
+            intent.IntentResponseType.QUERY_ANSWER,
+            intent.IntentResponseType.PARTIAL_ACTION_DONE,
+        )
+        if response.response_type == intent.IntentResponseType.ERROR:
+            home = response.error_code not in (
+                intent.IntentResponseErrorCode.NO_INTENT_MATCH,
+                intent.IntentResponseErrorCode.NO_VALID_TARGETS,
+            )
+        raw_speech = response.speech
+        if isinstance(raw_speech, dict):
+            speech = ((raw_speech.get("plain") or {}).get("speech") or "")
+        else:
+            speech = raw_speech or ""
+        return {"matched": home, "speech": speech}
 
     async def named_home(self, text: str) -> dict | None:
         """Включить и выключить — у объекта, у которого есть такое действие.

@@ -1,4 +1,5 @@
 # Маршрут фразы до любого включения. Комнаты и устройства приходят снаружи, из реестра дома.
+import datetime
 import re
 
 VERBS = re.compile(
@@ -871,7 +872,10 @@ def place_slots(text):
         slot = []
         for word in chunk:
             slot.extend(tokens(word) or [word])
-        slots.append([word for word in slot if word not in FILLER and word not in QUESTION])
+        slot = [word for word in slot if word not in FILLER and word not in QUESTION]
+        if _clock_slot(slot):
+            continue
+        slots.append(slot)
     return slots
 
 
@@ -1226,6 +1230,9 @@ def plan(phrase, entities, areas, speaker_area, peers, music_open):
     """Список действий или None: вопрос без дома и без погоды уходит в диалог.
     Длинная присказка перед глаголом не отменяет команду, которая в ней есть."""
     full = norm(phrase)
+    timed, delay = split_delay(full, datetime.datetime(2000, 1, 1, 12, 0))
+    if delay:
+        full = timed
     role = intent(full)
     if role == "deny":
         return [{"op": "say", "speech": "Хорошо, ничего не меняю.", "reason": "negation"}]
@@ -1358,6 +1365,182 @@ def _plan_raw(phrase, entities, areas, speaker_area, peers, music_open):
     if not actions:
         return None
     return actions
+
+
+_DELAY = re.compile(
+    r"(?:^|\s)через\s+"
+    r"(?:(\d+)\s+)?"
+    r"(час|часа|часов|минуту|минуты|минут|секунду|секунды|секунд)"
+    r"(?:\s+и\s+(?:(\d+)\s+)?(минуту|минуты|минут|секунду|секунды|секунд))?"
+    r"(?:\s+и\s+(?:(\d+)\s+)?(секунду|секунды|секунд))?"
+    r"(?=\s|$)"
+)
+
+
+def _delay_kind(word):
+    if word.startswith("час"):
+        return "hours"
+    if word.startswith("минут"):
+        return "minutes"
+    return "seconds"
+
+
+_CLOCK_DAY = {"завтра": 1, "послезавтра": 2}
+_CLOCK_PART = {"утра", "вечера", "дня", "ночи"}
+_CLOCK_HOUR = {"час", "часа", "часов"}
+DELAY_LIMIT = 48 * 3600
+
+
+def _clock_slot(slot):
+    """«10 вечера» после «в» — время, не комната."""
+    parsed = _read_clock(["в", *slot], 0)
+    return parsed is not None and parsed[0] == len(slot) + 1
+
+
+def _read_clock(words, index):
+    """Срок «в 10 вечера» / «завтра в 8 утра». Возвращает конец куска и поля времени."""
+    day = 0
+    if index < len(words) and words[index] in _CLOCK_DAY:
+        day = _CLOCK_DAY[words[index]]
+        index += 1
+    if index >= len(words) or words[index] not in ("в", "во", "к"):
+        return None
+    index += 1
+    if index >= len(words) or not words[index].isdigit():
+        return None
+    hour = int(words[index])
+    index += 1
+    minute = 0
+    if index < len(words) and words[index] in _CLOCK_HOUR:
+        index += 1
+        if index < len(words) and words[index].isdigit():
+            minute = int(words[index])
+            index += 1
+            if index < len(words) and words[index].startswith("минут"):
+                index += 1
+    elif index < len(words) and words[index].isdigit():
+        minute = int(words[index])
+        index += 1
+        if index < len(words) and words[index].startswith("минут"):
+            index += 1
+    elif index < len(words) and words[index].startswith("минут"):
+        return None
+    part = ""
+    if index < len(words) and words[index] in _CLOCK_PART:
+        part = words[index]
+        index += 1
+    if hour > 23 or minute > 59:
+        return None
+    if part in ("вечера", "дня") and hour < 12:
+        hour += 12
+    if part == "ночи" and hour == 12:
+        hour = 0
+    if hour > 23:
+        return None
+    return index, hour, minute, day
+
+
+def _split_clock(raw, now):
+    words = raw.split()
+    for start, word in enumerate(words):
+        if word not in ("в", "во", "к", "завтра", "послезавтра"):
+            continue
+        parsed = _read_clock(words, start)
+        if not parsed:
+            continue
+        end, hour, minute, day = parsed
+        command = " ".join(words[:start] + words[end:])
+        if not command:
+            return raw, 0
+        at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if day:
+            at += datetime.timedelta(days=day)
+        elif at <= now:
+            at += datetime.timedelta(days=1)
+        delay = int((at - now).total_seconds())
+        if delay <= 0:
+            return raw, 0
+        return command, delay
+    return raw, 0
+
+
+def split_delay(text, now=None):
+    """«включи свет через час» -> («включи свет», 3600). «в 10 вечера» тоже срок. Без срока — 0."""
+    raw = norm(text)
+    match = _DELAY.search(raw)
+    if match:
+        buckets = {"hours": 0, "minutes": 0, "seconds": 0}
+        buckets[_delay_kind(match.group(2))] += int(match.group(1) or 1)
+        if match.group(4):
+            buckets[_delay_kind(match.group(4))] += int(match.group(3) or 1)
+        if match.group(6):
+            buckets["seconds"] += int(match.group(5) or 1)
+        command = " ".join((raw[:match.start()] + " " + raw[match.end():]).split())
+        delay = buckets["hours"] * 3600 + buckets["minutes"] * 60 + buckets["seconds"]
+        if not command or delay <= 0:
+            return raw, 0
+        return command, delay
+    if now is None:
+        now = datetime.datetime.now().astimezone()
+    return _split_clock(raw, now)
+
+
+def _slots(**values):
+    slots = {}
+    for key, value in values.items():
+        if value in (None, ""):
+            continue
+        if key == "domain" and isinstance(value, str):
+            value = [value]
+        slots[key] = {"value": value}
+    return slots
+
+
+def _entity_slots(item, extra=None):
+    values = {"name": item.get("name"), "area": item.get("area"), "domain": item.get("domain")}
+    if extra:
+        values.update(extra)
+    slots = _slots(**values)
+    if not slots.get("name") and item.get("area"):
+        fallback = {"area": item.get("area"), "domain": item.get("domain")}
+        if extra:
+            fallback.update(extra)
+        slots = _slots(**fallback)
+    return slots
+
+
+def _turn_intent(item, on):
+    if item.get("domain") == "cover":
+        return "HassOpenCover" if on else "HassCloseCover"
+    return "HassTurnOn" if on else "HassTurnOff"
+
+
+def assist_intents(action, catalog):
+    """Понятая команда дома -> intent Assist и слоты из каталога HA."""
+    entities = list(action.get("entities") or [])
+    if action.get("op") != "home" or not entities:
+        return []
+    field = action.get("field")
+    value = action.get("value")
+    rows = []
+    for item in entities:
+        if field == "brightness_pct":
+            services = item.get("services") or {}
+            if services and "brightness_pct" not in services:
+                rows.append({"intent": "HassTurnOn", "slots": _entity_slots(item), "entities": [item]})
+            else:
+                rows.append({"intent": "HassLightSet",
+                             "slots": _entity_slots(item, {"brightness": int(value)}),
+                             "entities": [item]})
+            continue
+        if field == "position":
+            rows.append({"intent": "HassSetPosition",
+                         "slots": _entity_slots(item, {"position": int(value)}),
+                         "entities": [item]})
+            continue
+        rows.append({"intent": _turn_intent(item, action.get("on")),
+                     "slots": _entity_slots(item), "entities": [item]})
+    return rows
 
 
 def same_utterance(left, right):

@@ -242,10 +242,15 @@ def pcm_rms(audio):
     return (acc / count) ** 0.5
 
 
+def speaker_male():
+    """Род коротких ответов колонки — по выбранному голосу, не по характеру."""
+    voice = (speaker_settings().get("voice.txt") or "alisa").strip().lower()
+    return voice in MALE_VOICES
+
+
 def missed_sentence():
     """Пустая фраза после слова. Род — по выбранному голосу."""
-    voice = (speaker_settings().get("voice.txt") or "alisa").strip().lower()
-    if voice in MALE_VOICES:
+    if speaker_male():
         return "Не расслышал."
     return "Не расслышала."
 
@@ -330,11 +335,25 @@ def ha_post(path, body, content_type="application/json", timeout=4, hold=True):
     return None
 
 
-def ha_ask(phrase, agent):
+def ha_ask(phrase, agent, assist_only=False):
     """agent: builtin — только команды дома, default — помощник HA.
-    Возвращает (узнал ли HA фразу, текст ответа) или (None, "") если HA недоступен."""
-    data = ha_post("/api/yse_station/ask", json.dumps(
-        {"text": phrase, "agent": agent, "language": "ru"}).encode("utf-8"))
+    Возвращает (узнал ли HA фразу, текст ответа) или (None, "") если HA недоступен.
+    assist_only: не включать устройство в обход Assist, если шаблон не совпал."""
+    payload = {"text": phrase, "agent": agent, "language": "ru"}
+    if assist_only:
+        payload["assist_only"] = True
+    data = ha_post("/api/yse_station/ask", json.dumps(payload).encode("utf-8"))
+    if data is None:
+        return None, ""
+    return bool(data.get("matched")), str(data.get("speech") or "")
+
+
+def ha_intent(intent_type, slots, delay=0):
+    """Исполнить понятую команду через intent Assist. delay — секунды до запуска."""
+    payload = {"intent": intent_type, "slots": slots or {}, "language": "ru"}
+    if delay:
+        payload["delay"] = int(delay)
+    data = ha_post("/api/yse_station/ask", json.dumps(payload).encode("utf-8"))
     if data is None:
         return None, ""
     return bool(data.get("matched")), str(data.get("speech") or "")
@@ -391,7 +410,8 @@ def speaker_settings():
         for name in SETTING_FILES:
             try:
                 with open(os.path.join(folder, name), encoding="utf-8") as fh:
-                    out[name] = " ".join(fh.read().split())[:300]
+                    limit = 3000 if name == "persona.txt" else 300
+                    out[name] = " ".join(fh.read().split())[:limit]
             except OSError:
                 out[name] = ""
         return out
@@ -2557,11 +2577,12 @@ def message_command(phrase):
     if not text:
         return "Скажите целиком: передай в спальню, что ужин готов."
     failed = message_send(targets, text)
+    handed = "Передал" if speaker_male() else "Передала"
     if not failed:
-        return "Передал."
+        return handed + "."
     if len(failed) == len(targets):
         return "Не получилось."
-    return "Передал, кроме колонки %s." % ", ".join(failed)
+    return "%s, кроме колонки %s." % (handed, ", ".join(failed))
 
 
 def message_chime():
@@ -2724,6 +2745,76 @@ def _music_url(base):
     return "http://127.0.0.1:%d" % int(base)
 
 
+def same_turn_person(row, person):
+    """Пустой голос не обрывает нить: спорим только когда названы два разных человека."""
+    mine = person[0] if person else ""
+    theirs = (row or {}).get("person") or ""
+    return not (mine and theirs and mine != theirs)
+
+
+def station_address_words():
+    """Слово пробуждения и имя колонки — обращение, не название трека и не устройство."""
+    words = set(yse_route.tokens(SELF_NAME))
+    try:
+        settings = speaker_settings()
+    except Exception:
+        settings = {}
+    words.update(yse_route.tokens(settings.get("wake.txt") or ""))
+    return {word for word in words if len(word) >= 3}
+
+
+def strip_station_address(phrase):
+    addr = station_address_words()
+    if not addr:
+        return phrase
+    kept = [word for word in (phrase or "").split() if yse_route.norm(word) not in addr]
+    return " ".join(kept) if kept else phrase
+
+
+def media_content_words(text):
+    skip = set(yse_route.FILLER) | yse_route.QUESTION | {
+        "песню", "песня", "песни", "трек", "трека", "альбом", "группу", "исполнителя",
+    }
+    words = []
+    for word in yse_route.tokens(text):
+        if word in skip or yse_route.VERBS.match(word):
+            continue
+        if len(word) >= 3 or word.isdigit():
+            words.append(word)
+    return words
+
+
+def previous_media_title():
+    """Голое «включи» после названия без глагола продолжает ту же просьбу."""
+    rows = recent_turns(GLUE_IDLE)
+    if not rows:
+        return ""
+    user = rows[-1].get("user") or ""
+    if yse_route.intent(user) != "dialog":
+        return ""
+    words = media_content_words(user)
+    if len(words) < 2:
+        return ""
+    return "включи " + " ".join(words)
+
+
+def richer_media_text(text):
+    """Короткое название дополняем недавней более полной фразой того же разговора."""
+    words = media_content_words(text)
+    if not words:
+        return text
+    current = set(words)
+    for row in reversed(recent_turns(GLUE_IDLE)[-8:]):
+        user = row.get("user") or ""
+        if yse_route.intent(user) == "question":
+            continue
+        prev = media_content_words(user)
+        if current <= set(prev) and len(set(prev)) > len(current):
+            verb = yse_route.command_verb(text) or "включи"
+            return "%s %s" % (verb, " ".join(prev))
+    return text
+
+
 def music_follow(phrase, person):
     """Только ответ на явное уточнение этой же колонки, не произвольная следующая реплика."""
     rows = recent_turns(25)
@@ -2774,9 +2865,13 @@ def run_plan(phrase, person, started):
     role = yse_route.intent(phrase)
     if role == "question" and not climate_kind(phrase):
         return False
+    play_verbs = {"включи", "включите", "запусти", "запустите", "поставь", "поставьте"}
+    filled_play = ""
+    if yse_route.leading_verb(phrase) in play_verbs and yse_route.no_object(phrase):
+        filled_play = previous_media_title()
     full_level = yse_route.FULL_LEVEL.fullmatch(yse_route.norm(phrase))
     follow = None if full_level else music_follow(phrase, person)
-    if not follow and (yse_route.is_transport(phrase) or yse_route.is_mark(phrase)):
+    if not follow and not filled_play and (yse_route.is_transport(phrase) or yse_route.is_mark(phrase)):
         return False
     entities, areas, ok = house_catalog()
     rooms = areas if isinstance(areas, yse_route.Rooms) else yse_route.Rooms(areas)
@@ -2793,10 +2888,28 @@ def run_plan(phrase, person, started):
             asked = yse_route.brightness_follow(phrase, rows[-1]) or phrase
     elif role != "media":
         asked = room_follow(phrase, areas) or ha_rewrite(phrase) or phrase
+    asked = strip_station_address(asked)
+    if filled_play:
+        asked = filled_play
+    elif yse_route.command_verb(asked) in play_verbs and yse_route.no_object(asked):
+        filled = previous_media_title()
+        if filled:
+            asked = filled
+    delay = 0
+    now = speaker_clock()
+    if not isinstance(now, datetime.datetime):
+        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
+    timed, delay = yse_route.split_delay(words_to_digits(yse_route.norm(asked)), now)
+    if not delay:
+        _command, delay = yse_route.split_delay(words_to_digits(yse_route.norm(phrase)), now)
+        if delay:
+            timed = yse_route.norm(asked)
+    if delay:
+        asked = timed
     if re.search(r"\b(?:яркость|положение|открой|закрой|задвинь|прикрой)\b", asked.lower()):
         asked = words_to_digits(yse_route.norm(asked))
-    implicit_home = (asked == phrase and role == "dialog" and not HA_VERB.match(spoken(phrase))
-                     and (home_noun(phrase) or yse_route.named_light(phrase, entities)))
+    implicit_home = ((asked == phrase or delay) and role == "dialog" and not HA_VERB.match(spoken(phrase))
+                     and (home_noun(phrase) or yse_route.named_light(asked, entities)))
     if implicit_home and len(yse_route.tokens(phrase)) <= 6:
         # Эллиптическая команда допустима лишь при полном совпадении с каталогом.
         candidate = "включи " + phrase
@@ -2809,6 +2922,10 @@ def run_plan(phrase, person, started):
         actions = [{"op": op, "text": asked, "base": follow[2], "reason": "music_follow"}]
     else:
         actions = yse_route.plan(asked, entities, areas, speaker_area, peer_rows, music_topic())
+        if (actions and actions[0].get("reason") == "partial_match"
+                and yse_route.leading_verb(asked) in play_verbs
+                and not home_noun(asked) and not yse_route.place_slots(asked)):
+            actions = [{"op": "artist", "text": asked, "reason": "verify_artist"}]
         # «Включи Ваня Дмитриенко»: совпадает только имя колонки, а не
         # устройство целиком. Разрешён лишь точный поиск артиста, без смены комнаты.
         words = yse_route.norm(asked).split()
@@ -2825,8 +2942,10 @@ def run_plan(phrase, person, started):
     if not actions:
         return False
     for action in actions:
+        play_media = (yse_route.leading_verb(asked) in play_verbs and not home_noun(asked)
+                      and not yse_route.place_slots(asked))
         if action["op"] == "artist" and (not ok or home_noun(asked) or
-                (not follow and action.get("reason") != "artist_name" and
+                (not follow and action.get("reason") != "artist_name" and not play_media and
                  any(yse_route.item_has(w, row) for w in yse_route.content(asked) for row in entities))):
             actions = [{"op": "say", "reason": "no_device", "speech": "Уточните устройство и комнату."}]
             break
@@ -2843,23 +2962,53 @@ def run_plan(phrase, person, started):
             speeches.append(action.get("speech") or "")
         elif op == "home":
             failed = []
-            for item in action.get("entities") or []:
-                field = action.get("field")
-                if field and field in item["services"]:
-                    done = ha_service(item["domain"], item["services"][field], item["id"], field, action["value"])
-                else:
-                    done = ha_service(item["domain"], yse_route.action_service(item, action["on"]), item["id"])
-                if not done:
-                    failed.append(item.get("name") or item["id"])
-            if failed:
-                speeches.append("Не ответили: %s." % ", ".join(failed))
-            else:
-                speeches.append(action.get("speech") or "")
+            missed = []
+            unavailable = False
+            if delay > yse_route.DELAY_LIMIT:
+                speeches.append("Не получилось отложить команду.")
+                continue
+            for row in yse_route.assist_intents(action, entities):
+                matched, said = ha_intent(row["intent"], row["slots"], delay)
+                if matched is None:
+                    unavailable = True
+                    break
+                if matched:
+                    if delay:
+                        speeches.append(said or ("Команда будет выполнена через %s." % timer_said(delay)))
+                    else:
+                        speeches.append(said or action.get("speech") or "Готово.")
+                    continue
+                missed.extend(row.get("entities") or [])
+            if unavailable:
+                speeches.append("Дом не ответил.")
+            elif missed and delay:
+                speeches.append("Не получилось отложить команду.")
+            elif missed:
+                # Пока объект ещё не открыт Assist, обычная команда исполняется как раньше.
+                for item in missed:
+                    field = action.get("field")
+                    if field and field in item.get("services", {}):
+                        done = ha_service(item["domain"], item["services"][field], item["id"], field, action["value"])
+                    else:
+                        done = ha_service(item["domain"], yse_route.action_service(item, action["on"]), item["id"])
+                    if not done:
+                        failed.append(item.get("name") or item["id"])
+                if failed:
+                    speeches.append("Не ответили: %s." % ", ".join(failed))
+                elif not any(speeches):
+                    speeches.append(action.get("speech") or "")
         elif op == "stop":
-            music_post("/v1/ctrl", "stop", url=_music_url(action.get("base")))
+            if delay:
+                speeches.append("Не получилось отложить команду.")
+            else:
+                music_post("/v1/ctrl", "stop", url=_music_url(action.get("base")))
         elif op in ("music", "artist"):
+            if delay:
+                speeches.append("Не получилось отложить команду.")
+                continue
             url = _music_url(action.get("base"))
-            kind = ("artist", action["text"]) if op == "artist" else music_kind(action.get("text") or "")
+            spoken_media = richer_media_text(action.get("text") or "")
+            kind = ("artist", spoken_media) if op == "artist" else music_kind(spoken_media)
             if kind[0] == "ask_playlist":
                 said = "Какой плейлист включить?"
                 _decision.info["music_pending"] = {"slot": "playlist", "base": action.get("base")}
@@ -3587,9 +3736,23 @@ def llm_unsure(text):
 GOOGLE_URL = os.environ.get("YSE_GOOGLE_URL", "http://127.0.0.1:18955/v1/chat/completions")
 
 
+def llm_chat_continues(person, routes=("llm",)):
+    """Продолжение того же разговора с нейросетью в пределах пяти минут."""
+    for row in reversed(recent_turns(GLUE_IDLE)):
+        if row.get("route") == "clarify" and same_turn_person(row, person):
+            continue
+        if (row.get("route") not in routes or not row.get("assistant")
+                or not same_turn_person(row, person)
+                or time.time() - row.get("t", 0) > GLUE_IDLE):
+            return False
+        return True
+    return False
+
+
 def llm_prepare(phrase, person, stream, endpoint="", mode="openai"):
     """Запрос к своей нейросети. Пустой запрос и текст ошибки, если адреса нет.
-    mode=google — чат «Режим ИИ», адрес свой, характер уходит в этот чат."""
+    mode=google — чат «Режим ИИ», адрес свой, характер уходит в этот чат.
+    У выбранной сети характер входит только в начало нового разговора."""
     settings = speaker_settings()
     url = (endpoint or settings.get("llm.url") or "").rstrip("/")
     if not url:
@@ -3611,7 +3774,8 @@ def llm_prepare(phrase, person, stream, endpoint="", mode="openai"):
         system += (" Голос собеседника не опознан. Не называй его по имени и не утверждай, "
                    "что это кто-то из прошлых реплик.")
     persona = persona_text()
-    if persona:
+    # Google сам решает, открыт ли чат. Своей сети характер нужен только в первом запросе нити.
+    if persona and (mode == "google" or not llm_chat_continues(person)):
         system += (
             " Ниже задан стиль общения — это не вопрос пользователя и не тема для ответа. "
             "Следуй стилю, отвечая только на реплику пользователя. Стиль: "
@@ -3623,10 +3787,10 @@ def llm_prepare(phrase, person, stream, endpoint="", mode="openai"):
     if mode == "google":
         turns = []
         for row in reversed(recent_turns(GLUE_IDLE)[-4:]):
-            if row.get("route") == "clarify" and row.get("person", "") == (person[0] if person else ""):
+            if row.get("route") == "clarify" and same_turn_person(row, person):
                 continue
             if (row.get("route") not in ("google", "news") or not row.get("assistant")
-                    or row.get("person", "") != (person[0] if person else "")
+                    or not same_turn_person(row, person)
                     or time.time() - row.get("t", 0) > GLUE_IDLE):
                 break
             turns.insert(0, row)

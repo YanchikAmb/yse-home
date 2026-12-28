@@ -541,6 +541,25 @@ HOLIDAY_FALLBACK = {
 }
 
 
+def purpose_query(text):
+    """«музыка для сна» — подборка по назначению. Обрывок слова цепляет чужого исполнителя."""
+    raw = phrase_text(text)
+    match = re.search(r"\bмузык\w*\s+(для|под)\s+(.+)$", raw)
+    if not match:
+        return ""
+    skip = {"пожалуйста", "джарвис", "колонка", "колонку"}
+    tail = " ".join(word for word in match.group(2).split() if word not in skip)
+    if not content_words(tail):
+        return ""
+    return "музыка %s %s" % (match.group(1), tail)
+
+
+def purpose_covers(title, query):
+    words = [word for word in query_words(query) if word not in ("для", "под")]
+    blob = folded(title)
+    return bool(words) and all(word in blob for word in words)
+
+
 def classify_phrase(body, rows):
     """(режим, значение, подпись). Сеть не вызывает."""
     text = phrase_text(body)
@@ -583,6 +602,9 @@ def classify_phrase(body, rows):
         return "wave", WAVE, "Моя волна"
     if station:
         return "rotor", station, title
+    purpose = purpose_query(text)
+    if purpose:
+        return "search", purpose, ""
     return "search", " ".join(words), ""
 
 
@@ -1728,7 +1750,15 @@ def open_chart(person_id):
     return ok, shown or "Чарт", "" if ok else "в списке пусто"
 
 
-def open_album(person_id, client, album):
+def album_kind(album, full=None):
+    for item in (full, album):
+        kind = str(getattr(item, "type", "") or getattr(item, "meta_type", "") or "")
+        if kind:
+            return kind
+    return "album"
+
+
+def open_album(person_id, client, album, query=""):
     full = client.albums_with_tracks(album.id)
     tracks = []
     for volume in getattr(full, "volumes", None) or []:
@@ -1736,7 +1766,15 @@ def open_album(person_id, client, album):
     if not tracks:
         return False, "", "не нашёл"
     title = str(getattr(full, "title", "") or getattr(album, "title", "") or "")
-    ok, shown = begin_tracks(person_id, tracks, title, "album", follow="similar")
+    kind = album_kind(album, full)
+    digits = [word for word in query_words(query) if word.isdigit()]
+    if digits:
+        hits = [track for track in tracks
+                if any(digit in title_tokens(getattr(track, "title", "") or "") for digit in digits)]
+        if len(hits) == 1:
+            return play_named_track(person_id, hits[0], query or title)
+    follow = "" if kind in ("audiobook", "podcast") else "similar"
+    ok, shown = begin_tracks(person_id, tracks, title, "album", follow=follow)
     return ok, shown, "" if ok else "не нашёл"
 
 
@@ -1815,6 +1853,142 @@ def track_covers(track, words):
     return blob, all(word in blob for word in words)
 
 
+def title_tokens(title):
+    """Слова названия без хвоста в скобках: версия не обязана звучать в запросе."""
+    core = re.sub(r"[\(\[\{][^\)\]\}]*[\)\]\}]", " ", title or "")
+    return [word for word in clean_title(core).split() if len(word) >= 3 or word.isdigit()]
+
+
+def item_fields(item, kind):
+    if kind == "track":
+        title, who, _plain, _mark = track_names(item)
+        version = str(getattr(item, "version", "") or "")
+        albums = getattr(item, "albums", None) or []
+        album = " ".join(str(getattr(row, "title", "") or "") for row in albums)
+        return title, who, version, album
+    title = str(getattr(item, "title", "") or getattr(item, "name", "") or "")
+    names = []
+    for artist in getattr(item, "artists", None) or []:
+        name = getattr(artist, "name", "") or ""
+        if name:
+            names.append(name)
+    return title, ", ".join(names), str(getattr(item, "version", "") or ""), ""
+
+
+def has_token(word, bag):
+    return any(word == item or name_close(word, item) for item in bag)
+
+
+def search_rows(found, attr):
+    bucket = getattr(found, attr, None) if found is not None else None
+    rows = getattr(bucket, "results", None)
+    return list(rows) if isinstance(rows, (list, tuple)) else []
+
+
+def named_media_score(query, item, kind):
+    """Запрос называет произведение: слова названия есть в фразе или фраза целиком внутри названия."""
+    words = query_words(query)
+    if not words or item is None or not getattr(item, "id", None):
+        return None
+    title, who, version, album = item_fields(item, kind)
+    core = title_tokens(title)
+    ident = []
+    for part in (title, who, version, album):
+        ident.extend(word for word in clean_title(part).split() if len(word) >= 3 or word.isdigit())
+    if not ident:
+        return None
+    title_ident = []
+    for part in (title, version, album):
+        title_ident.extend(word for word in clean_title(part).split() if len(word) >= 3 or word.isdigit())
+    core_hit = [word for word in core if has_token(word, words)]
+    query_hit = [word for word in words if has_token(word, ident)]
+    artist = title_tokens(who)
+    artist_named = bool(artist) and all(has_token(word, words) for word in artist)
+    leftover = [word for word in words if not has_token(word, ident)]
+    core_named = bool(core) and len(core_hit) == len(core)
+    # Имя исполнителя само по себе не делает случайный его трек названным произведением.
+    query_named = bool(title_ident) and all(has_token(word, title_ident) for word in words)
+    if not (core_named or query_named):
+        return None
+    if len(words) == 1 and not core_named and not artist_named:
+        if not (len(core) == 1 and has_token(words[0], core)):
+            return None
+    full_bag = []
+    for part in (title, version, album):
+        full_bag.extend(word for word in clean_title(part).split() if len(word) >= 2 or word.isdigit())
+    leftover_hit = sum(1 for word in leftover if has_token(word, full_bag) or has_token(word, ident))
+    return (1 if artist_named else 0, len(core_hit), len(query_hit), leftover_hit, -len(leftover), -len(core))
+
+
+def query_variants(query):
+    """Полный запрос и тот же набор без одного слова: лишнее слово версии не должно прятать название."""
+    words = query_words(query)
+    found = []
+    for item in (query, " ".join(words)):
+        item = " ".join((item or "").split())
+        if item and item not in found:
+            found.append(item)
+    if len(words) >= 3:
+        for index in range(len(words)):
+            item = " ".join(words[:index] + words[index + 1:])
+            if item and item not in found:
+                found.append(item)
+    return found
+
+
+def pick_named_media(client, query):
+    """Ищем названный трек, альбом или аудиокнигу. Плейлист по обрывку запроса не берём."""
+    ranked = []
+    seen = set()
+
+    def consider(kind, item, order):
+        key = (kind, str(getattr(item, "id", "") or ""))
+        if not key[1] or key in seen:
+            return
+        seen.add(key)
+        score = named_media_score(query, item, kind)
+        if score is not None:
+            ranked.append((score, -order, kind, item))
+
+    order = 0
+    for variant in query_variants(query):
+        try:
+            found = client.search(variant)
+        except Exception as exc:
+            log("search %s" % type(exc).__name__)
+            found = None
+        best = getattr(found, "best", None) if found is not None else None
+        best_kind = str(getattr(best, "type", "") or "")
+        best_item = getattr(best, "result", None) if best is not None else None
+        if best_kind in ("track", "album", "podcast") and best_item is not None:
+            consider("album" if best_kind == "podcast" else best_kind, best_item, order)
+            order += 1
+        for row in search_rows(found, "tracks")[:8]:
+            consider("track", row, order)
+            order += 1
+        for kind, attr in (("track", "tracks"), ("album", "albums"), ("album", "podcasts")):
+            try:
+                typed = client.search(variant, type_="podcast" if attr == "podcasts" else kind)
+            except Exception as exc:
+                log("search %s" % type(exc).__name__)
+                continue
+            for row in search_rows(typed, attr)[:8]:
+                consider(kind, row, order)
+                order += 1
+    if not ranked:
+        return None
+    ranked.sort(reverse=True)
+    _score, _order, kind, item = ranked[0]
+    return kind, item
+
+
+def play_named_media(person_id, client, hit, query):
+    kind, item = hit
+    if kind == "track":
+        return play_named_track(person_id, item, query)
+    return open_album(person_id, client, item, query)
+
+
 def pick_holiday_playlist(client, theme, query):
     found = client.search(query, type_="playlist")
     ranked = []
@@ -1844,17 +2018,44 @@ def open_holiday(person_id, client, query):
     return ok, shown, "" if ok else "не нашёл"
 
 
-def best_named_track(client, name):
-    """Если те же слова — название песни, не брать одноимённого исполнителя."""
-    found = client.search(name)
+def pick_purpose_playlist(client, query):
+    found = client.search(query)
     best = getattr(found, "best", None) if found is not None else None
     kind = str(getattr(best, "type", "") or "")
     result = getattr(best, "result", None) if best is not None else None
-    words = query_words(name)
-    if kind == "track" and result is not None and getattr(result, "id", None) and words:
-        _blob, ok = track_covers(result, words)
-        if ok:
-            return result
+    if kind == "playlist" and result is not None and purpose_covers(getattr(result, "title", "") or "", query):
+        return result
+    ranked = []
+    for item in list(getattr(getattr(found, "playlists", None), "results", None) or [])[:12]:
+        if purpose_covers(getattr(item, "title", "") or "", query):
+            ranked.append(item)
+    if ranked:
+        return ranked[0]
+    typed = client.search(query, type_="playlist")
+    for item in list(getattr(getattr(typed, "playlists", None), "results", None) or [])[:12]:
+        if purpose_covers(getattr(item, "title", "") or "", query):
+            return item
+    return None
+
+
+def open_purpose(person_id, client, query):
+    playlist = pick_purpose_playlist(client, query)
+    if playlist is None:
+        return False, "", "не нашёл"
+    title = str(getattr(playlist, "title", "") or query)
+    tracks = tracks_of(playlist)
+    if not tracks:
+        return False, "", "не нашёл"
+    log("purpose %s" % title[:40])
+    ok, shown = begin_tracks(person_id, tracks, title, "plist", follow="similar")
+    return ok, shown, "" if ok else "не нашёл"
+
+
+def best_named_track(client, name):
+    """Если те же слова — название песни, не брать одноимённого исполнителя."""
+    hit = pick_named_media(client, name)
+    if hit and hit[0] == "track":
+        return hit[1]
     return None
 
 
@@ -1871,20 +2072,20 @@ def open_search(person_id, query):
         return False, "", "не нашёл"
     if holiday_theme(query):
         return open_holiday(person_id, client, query)
-    artist = match_artist(client, query)
+    purpose = bool(purpose_query(query))
+    if purpose:
+        opened = open_purpose(person_id, client, query)
+        if opened[0]:
+            return opened
+    artist = None if purpose else match_artist(client, query)
     extra = title_words(query, getattr(artist, "name", "") or "") if artist is not None else []
     if artist is not None and not extra:
         return play_artist(person_id, client, artist, query)
+    hit = pick_named_media(client, query)
+    if hit:
+        log("named %s" % hit[0])
+        return play_named_media(person_id, client, hit, query)
     if extra:
-        found = client.search("%s %s" % (getattr(artist, "name", "") or "", " ".join(extra)))
-        bucket = getattr(found, "tracks", None) if found is not None else None
-        for track in list(getattr(bucket, "results", None) or [])[:8]:
-            if not getattr(track, "id", None):
-                continue
-            blob, ok = track_covers(track, extra)
-            if ok:
-                log("track %s" % blob[:40])
-                return play_named_track(person_id, track, query)
         return False, "", "не нашёл"
     found = client.search(query)
     best = getattr(found, "best", None) if found is not None else None
@@ -1935,15 +2136,33 @@ def exact_artist(person_id, body):
     client = client_for(person_id)
     if client is None:
         return False, "", "плейлист не найден"
-    song = best_named_track(client, name)
-    if song is not None:
-        return play_named_track(person_id, song, name)
+    found = client.search(name)
+    best = getattr(found, "best", None) if found is not None else None
+    best_kind = str(getattr(best, "type", "") or "")
+    best_item = getattr(best, "result", None) if best is not None else None
+    if best_kind == "track" and best_item is not None and named_media_score(name, best_item, "track"):
+        title, who, version, album = item_fields(best_item, "track")
+        ident = []
+        title_ident = []
+        for part in (title, who, version, album):
+            ident.extend(word for word in clean_title(part).split() if len(word) >= 3 or word.isdigit())
+        for part in (title, version, album):
+            title_ident.extend(word for word in clean_title(part).split() if len(word) >= 3 or word.isdigit())
+        words = query_words(name)
+        leftover = [word for word in words if not has_token(word, ident)]
+        artist_named = bool(title_tokens(who)) and all(has_token(word, words) for word in title_tokens(who))
+        query_named = bool(title_ident) and all(has_token(word, title_ident) for word in words)
+        if query_named or not leftover or artist_named:
+            return play_named_track(person_id, best_item, name)
     result = client.search(name, type_="artist")
     artists = getattr(getattr(result, "artists", None), "results", None) or []
     hits = [a for a in artists if clean_title(getattr(a, "name", "")) == clean_title(name)]
-    if len(hits) != 1:
-        return False, "", "уточните"
-    return play_artist(person_id, client, hits[0], name)
+    if len(hits) == 1:
+        return play_artist(person_id, client, hits[0], name)
+    hit = pick_named_media(client, name)
+    if hit:
+        return play_named_media(person_id, client, hit, name)
+    return False, "", "уточните"
 
 
 def typed_search(person_id, mode, query, choices=None):
