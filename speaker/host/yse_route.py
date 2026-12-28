@@ -192,7 +192,7 @@ def player_word(word):
 _PLAY = {"включи", "включите", "поставь", "поставьте", "запусти", "запустите", "играй", "сыграй"}
 _MUSIC_START = re.compile(
     r"^(?:(?:а|ну|теперь|пожалуйста) )*(?:(?:давай )?(?:включи(?:те)?|поставь(?:те)?|"
-    r"запусти(?:те)?|играй|сыграй|вруби|врубай|послушаем)|хочу послушать|давай) ")
+    r"запусти(?:те)?|играй|сыграй|вруби|врубай|сделай(?:те)?|послушаем)|хочу послушать|давай) ")
 _LIKES = re.compile(
     r"(?:(?:мой |мои |мою |мое )?(?:(?:самое |самые )?(?:любимое|избранное|лайки|"
     r"(?:любимые|избранные|понравившиеся|лайкнутые)(?: песни| треки| композиции)?|"
@@ -200,11 +200,297 @@ _LIKES = re.compile(
     r"(?:(?:все )?то |музыку |песни |треки |все )?(?:что |котор(?:ые|ая|ую) )?мне (?:нравится|нравятся|понравилось|понравились)|"
     r"(?:(?:все )?то что|музыку которую|(?:песни|треки) которые) я (?:люблю|лайкнул|лайкнула)|"
     r"(?:музыку |песни |треки )?из (?:моего )?избранного)")
-_GENRES = re.compile(
-    r"(?:(?:русский|иностранный|спокойный|веселый|энергичный) )?"
-    r"(?:рок|джаз|рэп|реп|хип-хоп|поп|попсу|шансон|блюз|классику|диско|техно|металл|электронику|"
-    r"что-нибудь (?:веселое|спокойное|энергичное|грустное|новенькое))")
 _GENERATED = {"дежавю", "премьера", "тайник", "плейлист дня"}
+_STATION_SKIP = {
+    "что", "то", "нибудь", "что-то", "что-нибудь", "чтонибудь",
+    "какой", "какая", "какое", "какие", "какой-нибудь", "какая-нибудь",
+    "какое-нибудь", "какие-нибудь", "музыку", "музыка", "музыке",
+    "песню", "песня", "песни", "трек", "треки", "пожалуйста", "мне",
+    "самое", "самый", "самую", "самые", "для", "под", "в", "во", "на",
+    "стиле", "жанре", "сделай", "сделайте",
+}
+# Снимок станций Яндекс Музыки: жанр, настроение, занятие, эпоха.
+# Совпадение по названию каталога, не по заранее выписанным фразам.
+_STATIONS = (
+    ("genre:pop", "Поп"), ("genre:meditation", "Музыка для медитации"),
+    ("genre:reggaeton", "Реггетон"), ("genre:rusestrada", "Русская эстрада"),
+    ("genre:rusrock", "Русский рок"), ("genre:films", "Музыка из фильмов"),
+    ("genre:vocal", "Опера и вокал"), ("genre:postpunk", "Постпанк"),
+    ("genre:rusfolk", "Русская музыка"), ("genre:tradjazz", "Традиционный джаз"),
+    ("genre:rusrap", "Русский рэп"), ("genre:lullaby", "Колыбельные"),
+    ("genre:techno", "Техно"), ("genre:soul", "Соул"),
+    ("genre:sport", "Спортивная музыка"), ("genre:local-indie", "Местная инди-музыка"),
+    ("genre:posthardcore", "Постхардкор"), ("genre:phonkgenre", "Фонк"),
+    ("genre:conjazz", "Современный джаз"), ("genre:modern", "Современная классика"),
+    ("genre:foreignrap", "Иностранный рэп и хип-хоп"), ("genre:funk", "Фанк"),
+    ("genre:house", "Хаус"), ("genre:tatar", "Татарская музыка"),
+    ("genre:kazestrada", "Казахская эстрада"), ("genre:rnr", "Рок-н-ролл"),
+    ("genre:tvseries", "Музыка из сериалов"), ("genre:dub", "Даб"),
+    ("genre:progmetal", "Прогрессив-метал"), ("genre:uzretropop", "Узбекская эстрада"),
+    ("genre:allrock", "Рок"), ("genre:epicmetal", "Эпический метал"),
+    ("genre:celtic", "Кельтская музыка"), ("genre:turkishrap", "Турецкий рэп и хип-хоп"),
+    ("genre:hardcore", "Хардкор"), ("genre:edmgenre", "EDM"),
+    ("genre:animated", "Музыка из мультфильмов"), ("genre:trance", "Транс"),
+    ("genre:prog", "Прогрессивный рок"), ("genre:classical", "Мировая классика"),
+    ("genre:classicalmasterpieces", "Шедевры мировой классики"),
+    ("genre:folkmetal", "Фолк-метал"),
+    ("genre:turkishalternative", "Турецкая альтернативная музыка"),
+    ("genre:ruspop", "Русская поп-музыка"), ("genre:indie", "Инди"),
+    ("genre:videogame", "Музыка из видеоигр"),
+    ("genre:israelirap", "Израильский рэп и хип-хоп"),
+    ("genre:breakbeatgenre", "Брейкбит"), ("genre:postrock", "Построк"),
+    ("genre:animemusic", "Аниме"), ("genre:newwave", "New Wave"),
+    ("genre:disco", "Диско"), ("genre:metal", "Метал"),
+    ("genre:balkan", "Балканская музыка"), ("genre:gothicmetal", "Готический метал"),
+    ("genre:arabicrap", "Арабский рэп и хип-хоп"), ("genre:bassgenre", "Бейс"),
+    ("genre:bebopgenre", "Бибоп"), ("genre:musical", "Мюзиклы"),
+    ("genre:kpop", "K-Pop"), ("genre:vocaljazz", "Вокальный джаз"),
+    ("genre:kazakhrap", "Рэп на казахском"), ("genre:dnb", "Драм-н-бэйс"),
+    ("genre:alternative", "Альтернатива"), ("genre:industrial", "Индастриал"),
+    ("genre:uzbekrap", "Рэп на узбекском"), ("genre:smoothjazz", "Смус-джаз"),
+    ("genre:dance", "Танцевальная музыка"), ("genre:eurofolk", "Европейская музыка"),
+    ("genre:bollywood", "Болливуд"), ("genre:turkishpop", "Турецкая поп-музыка"),
+    ("genre:dubstep", "Дабстеп"), ("genre:folkrock", "Фолк-рок"),
+    ("genre:egyptrap", "Египетский рэп и хип-хоп"), ("genre:jewish", "Еврейская музыка"),
+    ("genre:postmetal", "Постметал"), ("genre:electronics", "Электроника"),
+    ("genre:stonerrock", "Стоунер-рок"), ("genre:uzbekpop", "Узбекская поп-музыка"),
+    ("genre:triphopgenre", "Трип-хоп"), ("genre:bigbands", "Биг бэнды"),
+    ("genre:sludgemetal", "Сладж-метал"), ("genre:rap", "Рэп и хип-хоп"),
+    ("genre:japanesepop", "J-Pop"), ("genre:ukgaragegenre", "UK-гэридж"),
+    ("genre:bestofjazz", "Шедевры джаза"), ("genre:hardrock", "Хард-рок"),
+    ("genre:khaleejirap", "Халиджи рэп и хип-хоп"), ("genre:numetal", "Ню-метал"),
+    ("genre:turkishrock", "Турецкий рок"), ("genre:israelipop", "Израильская поп-музыка"),
+    ("genre:rnb", "R'n'B"), ("genre:levantrap", "Рэп и хип-хоп Леванта"),
+    ("genre:idmgenre", "IDM"), ("genre:moroccanrap", "Марокканский рэп и хип-хоп"),
+    ("genre:jazz", "Джаз"), ("genre:azerbaijanpop", "Азербайджанская поп-музыка"),
+    ("genre:metalcoregenre", "Металкор"), ("genre:ambientgenre", "Эмбиент"),
+    ("genre:newage", "Нью-эйдж"), ("genre:urduhiphop", "Урду хип-хоп и трэп"),
+    ("genre:hyperpopgenre", "Гиперпоп"), ("genre:blues", "Блюз"),
+    ("genre:classicmetal", "Хэви-метал"), ("genre:rock", "Иностранный рок"),
+    ("genre:mizrahi", "Мизрахи"), ("genre:reggae", "Регги"),
+    ("genre:israelirock", "Израильский рок"), ("genre:thrashmetal", "Трэш-метал"),
+    ("genre:lounge", "Лаундж"), ("genre:arabicpop", "Арабский поп"),
+    ("genre:ska", "Ска"), ("genre:experimental", "Экспериментальная музыка"),
+    ("genre:eastern", "Восточная музыка"), ("genre:deathmetal", "Дэт-метал"),
+    ("genre:egyptianpop", "Египетский поп"), ("genre:blackmetal", "Блэк-метал"),
+    ("genre:punk", "Панк"), ("genre:african", "Африканская музыка"),
+    ("genre:folk", "Музыка мира"), ("genre:khaleejipop", "Халиджи"),
+    ("genre:doommetal", "Дум-метал"), ("genre:latinfolk", "Латиноамериканская музыка"),
+    ("genre:amerfolk", "Американская музыка"),
+    ("genre:alternativemetal", "Альтернативный метал"), ("genre:estrada", "Эстрада"),
+    ("genre:qazaqpop", "Q-Pop"), ("genre:romances", "Романсы"),
+    ("genre:shanson", "Шансон"), ("genre:levantpop", "Левантийский поп"),
+    ("genre:country", "Кантри"), ("genre:iraqipop", "Иракский поп"),
+    ("genre:argentinetango", "Аргентинское танго"), ("genre:soundtrack", "Саундтреки"),
+    ("genre:moroccanpop", "Марокканский поп"), ("genre:armenian", "Армянская музыка"),
+    ("genre:punjabipopgenre", "Панджаби поп"), ("genre:relax", "Лёгкая музыка"),
+    ("genre:georgian", "Грузинская музыка"), ("genre:azerbaijani", "Азербайджанская музыка"),
+    ("genre:urdupopgenre", "Урду поп"), ("genre:caucasian", "Кавказская музыка"),
+    ("genre:children", "Детская музыка со всего мира"),
+    ("genre:turkishclassical", "Турецкая классическая музыка"),
+    ("genre:arabesquemusic", "Арабеска"), ("genre:turkishfolk", "Турецкая народная музыка"),
+    ("genre:bard", "Авторская песня"), ("genre:tarab", "Тараб"),
+    ("genre:mahraganat", "Махраганат"), ("genre:forchildren", "Детская музыка"),
+    ("genre:fairytales", "Сказки"), ("genre:kazakhfolk", "Казахская народная музыка"),
+    ("genre:classicalmusic", "Классическая музыка"), ("genre:folkgenre", "Фолк"),
+    ("mood:aggressive", "Агрессивное"), ("mood:spring", "Весеннее"),
+    ("mood:sad", "Грустное"), ("mood:winter", "Зимнее"),
+    ("mood:beautiful", "Красивое"), ("mood:cool", "Крутое"),
+    ("mood:summer", "Лето"), ("mood:dream", "Мечтательное"),
+    ("mood:haunting", "Мистическое"), ("mood:dark", "Мрачное"),
+    ("mood:newyear", "Новый год"), ("mood:autumn", "Осеннее"),
+    ("mood:happy", "Радостное"), ("mood:relaxed", "Отдыхаю"),
+    ("mood:sentimental", "Сентиментальное"), ("mood:calm", "Спокойное"),
+    ("mood:energetic", "Энергичное"), ("mood:epic", "Эпичное"),
+    ("activity:wake-up", "Просыпаюсь"), ("activity:run", "Бег"),
+    ("activity:workout", "Тренируюсь"), ("activity:driving", "За рулём"),
+    ("activity:road-trip", "В дороге"), ("activity:work-background", "Работаю"),
+    ("activity:party", "Вечеринка"), ("activity:romantic-date", "Свидание"),
+    ("activity:beloved", "Для влюблённых"), ("activity:fall-asleep", "Засыпаю"),
+    ("activity:study-background", "Для концентрации"),
+    ("epoch:the-greatest-hits", "Вечные хиты"), ("epoch:fifties", "1950-е"),
+    ("epoch:sixties", "1960-е"), ("epoch:seventies", "1970-е"),
+    ("epoch:eighties", "1980-е"), ("epoch:nineties", "1990-е"),
+    ("epoch:zeroes", "2000-е"), ("epoch:tenths", "2010-е"),
+    ("epoch:twenties", "2020-е"), ("personal:never-heard", "Незнакомое"),
+)
+# Смысл, которого нет в русском названии станции.
+_STATION_SENSE = (
+    ("романти", ("activity:romantic-date", "Свидание")),
+    ("танц", ("genre:dance", "Танцевальная музыка")),
+    ("попс", ("genre:pop", "Поп")),
+    ("весел", ("mood:happy", "Радостное")),
+    ("классик", ("genre:classicalmusic", "Классическая музыка")),
+    ("металл", ("genre:metal", "Метал")),
+    ("тренир", ("activity:workout", "Тренируюсь")),
+    ("реп", ("genre:rap", "Рэп и хип-хоп")),
+    ("хипхоп", ("genre:rap", "Рэп и хип-хоп")),
+)
+_TITLE_SKIP = {
+    "музыка", "музыку", "песня", "песни", "для", "из", "и", "на", "в", "во",
+    "со", "всего", "мира",
+}
+_ADJ_END = tuple(sorted((
+    "ого", "ему", "ыми", "ими", "ами", "ями", "ый", "ий", "ой", "ая", "яя",
+    "ое", "ее", "ую", "юю", "ые", "ие", "ым", "им", "ом", "ем", "ых", "их",
+), key=len, reverse=True))
+_NOUN_END = tuple(sorted((
+    "ами", "ями", "ов", "ев", "ей", "ом", "ем", "ах", "ях", "ам", "ям",
+    "ой", "ою", "ею", "ью", "а", "я", "у", "ю", "е", "ы", "и",
+), key=len, reverse=True))
+_STATION_RANK = {"genre": 0, "activity": 1, "mood": 2, "epoch": 3, "personal": 4}
+_EPOCHS = (
+    ("50", "пятидесят", "epoch:fifties", "1950-е"),
+    ("60", "шестидесят", "epoch:sixties", "1960-е"),
+    ("70", "семидесят", "epoch:seventies", "1970-е"),
+    ("80", "восьмидесят", "epoch:eighties", "1980-е"),
+    ("90", "девяност", "epoch:nineties", "1990-е"),
+    ("2000", "двухтысяч", "epoch:zeroes", "2000-е"),
+)
+_VAGUE = ("нормальн", "хорош", "обычн")
+MOOD_ENERGY = {
+    "mood:happy": "fun",
+    "mood:energetic": "active",
+    "mood:calm": "calm",
+    "mood:sad": "sad",
+}
+ROTOR_BASES = ("genre", "activity", "epoch")
+
+
+def _fold(text):
+    return (text or "").lower().replace("ё", "е")
+
+
+def _station_tokens(text):
+    return re.findall(r"[a-zа-я0-9]+", _fold(text).replace("-", " "))
+
+
+def _title_words(title):
+    return [word for word in _station_tokens(title) if word not in _TITLE_SKIP]
+
+
+def _stem(word):
+    value = _fold(word)
+    for end in _ADJ_END:
+        if value.endswith(end) and len(value) - len(end) >= 4:
+            return value[:-len(end)]
+    for end in _NOUN_END:
+        if value.endswith(end) and len(value) - len(end) >= 4:
+            return value[:-len(end)]
+    if value.endswith("лл") and len(value) >= 5:
+        return value[:-1]
+    return value
+
+
+def _close_word(left, right):
+    left, right = _fold(left), _fold(right)
+    if left == right:
+        return True
+    a, b = _stem(left), _stem(right)
+    if a == b and len(a) >= 3:
+        return True
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n >= 6
+
+
+def station_words(text):
+    return [word for word in re.findall(r"[a-zа-я0-9-]+", norm(text)) if word not in _STATION_SKIP]
+
+
+def station_word(word):
+    """Одна станция каталога для слова. Имя исполнителя сюда не попадает."""
+    raw = _fold(word)
+    if not raw or raw in _STATION_SKIP:
+        return None
+    sensed = []
+    compact = raw.replace("-", "")
+    stemmed = _stem(raw)
+    for prefix, pair in _STATION_SENSE:
+        if compact.startswith(prefix) or stemmed.startswith(prefix):
+            sensed.append(pair)
+    hits = list(sensed)
+    for sid, title in _STATIONS:
+        words = _title_words(title)
+        if raw == _fold(title) or any(_close_word(raw, item) for item in words):
+            hits.append((sid, title))
+    if not hits:
+        return None
+    ranked = []
+    seen = set()
+    for sid, title in hits:
+        if sid in seen:
+            continue
+        seen.add(sid)
+        words = _title_words(title)
+        first = words[0] if words else ""
+        ranked.append((
+            0 if raw == _fold(title) else 1,
+            0 if first and (_close_word(raw, first) or raw == first) else 1,
+            _STATION_RANK.get(sid.split(":", 1)[0], 9),
+            len(title),
+            sid,
+            title,
+        ))
+    ranked.sort()
+    return ranked[0][4], ranked[0][5]
+
+
+def localize_station(words, station, title):
+    russian = any(word.startswith("русск") for word in words)
+    foreign = any(word.startswith("иностран") for word in words)
+    if russian and station == "genre:allrock":
+        return "genre:rusrock", "Русский рок"
+    if russian and station == "genre:pop":
+        return "genre:ruspop", "Русская поп-музыка"
+    if russian and station == "genre:rap":
+        return "genre:rusrap", "Русский рэп"
+    if foreign and station == "genre:allrock":
+        return "genre:rock", "Иностранный рок"
+    return station, title
+
+
+def prefer_station(pairs):
+    return sorted(pairs, key=lambda item: _STATION_RANK.get(item[0].split(":", 1)[0], 9))[0]
+
+
+def station_choice(words):
+    """Жанр, настроение, занятие или эпоха по каталогу станций."""
+    markers = [word for word in words if word.startswith("русск") or word.startswith("иностран")]
+    rest = [word for word in words if word not in markers]
+    if any(word.startswith("вечн") for word in rest) and any(word.startswith("хит") for word in rest):
+        return "epoch:the-greatest-hits", "Вечные хиты"
+    if rest and all(word.startswith("популяр") for word in rest):
+        return "chart", "Чарт"
+    if rest and all(any(word.startswith(stem) for stem in _VAGUE) for word in rest):
+        return "wave", "Моя волна"
+    if len(rest) == 1 and (rest[0].startswith("новеньк") or rest[0].startswith("незнаком")):
+        return "personal:never-heard", "Незнакомое"
+    plain = " ".join(rest)
+    for num, stem, station, title in _EPOCHS:
+        forms = (num, num + "-х", num + "х", num + "-е", num + "е")
+        if plain in forms or any(word.startswith(stem) for word in rest):
+            if not any(word not in forms and not word.startswith(stem) for word in rest):
+                return station, title
+    mapped = []
+    for word in rest:
+        found = station_word(word)
+        if not found:
+            return "", ""
+        mapped.append(found)
+    if not mapped:
+        return "", ""
+    bases = [item for item in mapped if item[0].split(":", 1)[0] in ROTOR_BASES]
+    moods = [item for item in mapped if item[0] in MOOD_ENERGY]
+    if len(bases) == 1 and len(moods) == 1 and len(mapped) == 2:
+        station, title = bases[0]
+        station, title = localize_station(markers + rest, station, title)
+        return "%s@%s" % (station, MOOD_ENERGY[moods[0][0]]), "%s, %s" % (title, moods[0][1].lower())
+    station, title = prefer_station(mapped)
+    return localize_station(markers + rest, station, title)
 
 
 def music_request(text):
@@ -235,13 +521,17 @@ def music_request(text):
         return "playlist", body
     if explicit and body in ("чарт", "хиты", "популярное", "топ чарта"):
         return "chart", ""
-    if explicit and _GENRES.fullmatch(body):
+    if explicit and station_choice(station_words(body))[0]:
         return "station", body
     if explicit:
-        for prefix, mode in (("песню ", "track"), ("трек ", "track"), ("альбом ", "album"),
+        for prefix, mode in (("песню ", "track"), ("песня ", "track"), ("трек ", "track"), ("альбом ", "album"),
                              ("исполнителя ", "artist"), ("группу ", "artist"), ("артиста ", "artist")):
             if body.startswith(prefix):
                 return mode, body[len(prefix):]
+        # «Включи <исполнитель> песня <название>»: ищем трек, не всю дискографию.
+        track = re.fullmatch(r"(.+?) (?:песню|песня|трек) (.+)", body)
+        if track and not command_verb(track[1]):
+            return "track", track[1] + " " + track[2]
     return "", ""
 
 
@@ -277,8 +567,15 @@ def intent(text):
     words = request_words(raw)
     if not words:
         return "dialog"
+    # В условии «если ... надо выключить отопление» нет команды устройствам.
+    if words[0] == "если" or words[:2] in (["а", "если"], ["даже", "если"]):
+        return "question"
+    # «Не» внутри названия трека не запрет. Второй глагол и «не включай» остаются отказом.
+    title_negation = (bool(music_request(raw)[0]) and not JOIN.search(raw)
+                      and not any(command_verb(word) for word in words[1:]))
     if (_NEGATED.search(raw) or re.match(r"^(?:не надо|не нужно|не хочу)\b", raw)
-            or ("не" in words and (command_verb(raw) or any(player_word(w) for w in words)) and not is_mark(raw))):
+            or ("не" in words and (command_verb(raw) or any(player_word(w) for w in words)) and not is_mark(raw)
+                and not title_negation)):
         return "deny"
     if (words[0] in QUESTION or words[0] in {"можно", "знаешь", "расскажи", "объясни", "поищи"}
             or (words[0] in {"скажи", "скажите", "подскажи"} and any(w in QUESTION for w in words[1:3]))):
@@ -693,13 +990,14 @@ def _home_bind(text, device_words, areas_named, entities):
         return {"op": "say", "speech": "В указанной комнате такого устройства нет.", "reason": "no_match"}
     if any(not _available(item) for item in chosen):
         return {"op": "say", "speech": "Устройство сейчас недоступно.", "reason": "unavailable"}
-    if len(chosen) == 1:
-        names = chosen[0].get("name") or chosen[0]["id"]
-    else:
-        rooms = [area for area in areas_named if area not in missing]
-        names = "Свет в %s." % " и ".join(rooms)
     verb = command_verb(text)
     on = not bool(OFF.match(verb))
+    if device_words in (["свет"], ["освещение"]) and all(item["domain"] == "light" for item in chosen):
+        names = "Свет включён." if on else "Свет выключен."
+    elif len(chosen) == 1:
+        names = chosen[0].get("name") or chosen[0]["id"]
+    else:
+        names = "Готово."
     if verb.startswith(("открой", "закрой")) and any(item["domain"] not in ("lock", "valve", "cover") for item in chosen):
         return {"op": "say", "speech": "Это устройство нельзя открыть или закрыть.", "reason": "wrong_action"}
     if any(item["domain"] == "lock" for item in chosen) and not verb.startswith(("открой", "закрой")):
@@ -711,6 +1009,10 @@ def _home_bind(text, device_words, areas_named, entities):
 
 def level_plan(text, entities, areas, speaker_area):
     """Только абсолютный процент. В HA 0 — полностью закрыто, 100 — открыто."""
+    if "яркость" in text or re.match(r"^(?:включи |сделай )?свет\b", text):
+        text = re.sub(r" на (?:всю|полную|максимум)(?: пожалуйста)?$", " на 100", text)
+        text = re.sub(r"^(?:включи |сделай )?свет(?= .*на 100$)", "яркость света", text)
+        text = re.sub(r"^яркость на 100$", "яркость света на 100", text)
     match = re.fullmatch(
         r"(?:(?:поставь|выстави|установи|сделай|измени) )?(яркость|положение) (.+?) (?:на |до )?(\d+)(?: процент\w*)?", text)
     if not match:
@@ -734,28 +1036,104 @@ def level_plan(text, entities, areas, speaker_area):
         return [action]
     if action["op"] != "home":
         return [{"op": "say", "speech": "Уточните устройство и комнату.", "reason": "level_target"}]
+    if field == "brightness_pct" and all(e["domain"] == "light" for e in action["entities"]):
+        switches = [e for e in action["entities"] if field not in e.get("services", {})]
+        if switches:
+            if value != 100:
+                return [{"op": "say", "speech": "У этого света есть только включение и выключение.",
+                         "reason": "unsupported_level"}]
+            action.update(reason="full_light", speech="Свет включён на полную.")
+            if len(switches) == len(action["entities"]):
+                return [action]
+            # В смешанной группе реле включаются, диммеры получают 100 %.
+            action.update(field=field, value=value)
+            return [action]
     if not all(field in item.get("services", {}) for item in action["entities"]):
         return [{"op": "say", "speech": "Устройство не поддерживает такую регулировку.", "reason": "unsupported_level"}]
     action.update(field=field, value=value, reason=field, speech="%s — %d процентов." % (kind.capitalize() if kind != "открой" else "Положение", value))
     return [action]
 
 
+FULL_LEVEL = re.compile(r"на (?:всю|полную|максимум)(?: пожалуйста)?")
+
+
+def brightness_follow(text, previous):
+    """Только явная яркость из последнего хода. Не переносим «на всю» на плеер."""
+    if not FULL_LEVEL.fullmatch(norm(text)) or previous.get("route") not in ("ha", "plan"):
+        return ""
+    prev = norm(previous.get("asked") or "")
+    match = re.fullmatch(r"(?:(?:выстави|установи|поставь|сделай|измени) )?яркость (.+)", prev)
+    if not match or "не" in tokens(prev):
+        return ""
+    target = re.sub(r" (?:на |до )?(?:всю|полную|максимум|\d+(?: процент\w*)?)(?: пожалуйста)?$", "", match[1])
+    return "яркость %s на 100" % target
+
+
+def loud_artist(text, entities, areas):
+    """Не превращать устройство или команду в имя. Плеер дополнительно проверит точное совпадение."""
+    match = re.fullmatch(r"(?:(?:включи|запусти) )?([\w-]+(?: [\w-]+){0,3}) на (?:максимум|полную|всю)(?: пожалуйста)?", text)
+    if not match:
+        return ""
+    name = match[1]
+    words = tokens(name)
+    if (not words or intent(name) != "dialog" or areas_in_phrase(areas, words)
+            or any(w in QUESTION | FILLER or w.startswith(("яркост", "громкост", "звук", "свет", "будильник"))
+                   or VERBS.match(w) or player_word(w) or any(item_has(w, e) for e in entities) for w in words)):
+        return ""
+    return "включи " + name
+
+
 def _destination(text, areas, peers, speaker_area):
     """«В спальне» при слове плеера — колонка этой комнаты, а не свет."""
-    words = content(text)
+    # Имена в названии или фамилии исполнителя не задают адрес. Извлекаем
+    # только адрес после предлога, сохраняя остальные слова (в том числе «Ваня»).
+    words = norm(text).split()
     known = Rooms(list(dict.fromkeys(a for a in [*areas, speaker_area, *(p.get("area") for p in peers)] if a)),
                   getattr(areas, "aliases", {}))
-    found = areas_in_phrase(known, words)
-    if len(found) > 1:
+    addresses = []
+    names = [(area, tokens(name)) for area in known for name in [area, *known.aliases.get(area, [])]]
+    for index, word in enumerate(words):
+        if word not in ("в", "во", "на"):
+            continue
+        start = index + 1
+        named = words[start:start + 1] in (["комнате"], ["колонке"], ["колонку"])
+        if named:
+            start += 1
+        slot = []
+        cursor = start
+        while cursor < len(words) and words[cursor] not in ("в", "во", "на"):
+            slot.append(words[cursor])
+            cursor += 1
+        hits = [(area, len(parts)) for area, parts in names
+                if parts and len(slot) >= len(parts)
+                and all(same(a, b) for a, b in zip(parts, slot))]
+        if hits:
+            longest = max(size for _, size in hits)
+            chosen = {area for area, size in hits if size == longest}
+            if len(chosen) != 1:
+                return {"base": "ambiguous"}, text
+            addresses.append((chosen.pop(), index, start + longest))
+            continue
+        # «В детской» — комната, если такое начало названия одно. Имя без предлога адресом не становится.
+        found = areas_in_phrase(known, slot[:1]) if slot else []
+        if len(found) == 1:
+            area = found[0]
+            parts = [part for name in [area, *known.aliases.get(area, [])] for part in tokens(name)]
+            size = 0
+            while size < len(slot) and any(slot[size] == part or same(slot[size], part) for part in parts):
+                size += 1
+            if size:
+                addresses.append((area, index, start + size))
+                continue
+        if named or len(found) > 1 or (slot and areas_in_phrase(known, slot[:1])):
+            return {"base": "ambiguous"}, text
+    areas_found = {area for area, _, _ in addresses}
+    if len(areas_found) > 1:
         return {"base": "ambiguous"}, text
-    if len(found) != 1:
+    if not addresses:
         return None, text
-    area = found[0]
-    selected = room_words(known, area, words)
-    if not selected:
-        return {"base": "ambiguous"}, text
-    kept = [word for word in tokens(text) if word not in selected]
-    stripped = " ".join(word for word in kept if word not in ("в", "во", "на", "колонке", "комнате"))
+    area, index, end = addresses[0]
+    stripped = " ".join(words[:index] + words[end:])
     if area == speaker_area:
         return {"area": area, "base": "local"}, stripped or text
     hits = [p for p in peers if p.get("area") == area]
@@ -857,12 +1235,17 @@ def plan(phrase, entities, areas, speaker_area, peers, music_open):
     if role in ("call", "message"):
         return None
     # Не дробить название «Я и ты» на две команды. Второй глагол остаётся границей.
-    if role == "media" and JOIN.search(full) and music_request(full)[0] in ("playlist", "track", "album", "artist") and not any(
+    if role == "media" and music_request(full)[0] in ("playlist", "track", "album", "artist") and not any(
             leading_verb(part) or command_verb(part) for part in _pieces(full)[1:]):
         return _player_actions(full, "", entities, areas, peers, speaker_area)
     level = level_plan(full, entities, areas, speaker_area)
     if level:
         return level
+    if FULL_LEVEL.fullmatch(full):
+        return [{"op": "say", "reason": "missing_target", "speech": "Что поставить на максимум: яркость или громкость?"}]
+    artist = loud_artist(full, entities, areas)
+    if artist:
+        return [{"op": "artist", "text": artist, "reason": "verify_artist", "value": 100}]
     actions = _plan_raw(full, entities, areas, speaker_area, peers, music_open)
     cut = command_clause(phrase)
     if cut != full and not _useful(actions):

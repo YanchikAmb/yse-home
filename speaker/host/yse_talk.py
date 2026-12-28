@@ -3,6 +3,7 @@
 # Кто отвечает — settings/nn.txt: yandex, ha, openai, google. Время, температуру и погоду знаем сами.
 import array
 import asyncio
+import contextlib
 import datetime
 import difflib
 import io
@@ -40,6 +41,8 @@ from websockets.exceptions import WebSocketException
 
 HOST = "0.0.0.0"
 BASE = int(os.environ.get("YSE_BASE", "18765"))
+# Пилот на Midi спальни. Не менять уровень записи для сравнения между комнатами.
+QUIET_MIDI = BASE == 18815 and os.environ.get("YSE_PLAY") != "http"
 PORT = BASE + 3
 MUSIC_URL = "http://127.0.0.1:%d" % (BASE + 1)
 HA_FILE = "/storage/yse/ha.url"
@@ -128,7 +131,7 @@ _listen_lock = threading.Lock()
 
 
 def start_voice_log():
-    if os.environ.get("YSE_PLAY") != "http":
+    if not QUIET_MIDI and os.environ.get("YSE_PLAY") != "http":
         return
     try:
         folder = os.environ.get("YSE_TRACE_DIR", "/storage/yse/run")
@@ -951,11 +954,54 @@ def music_now_text():
     return "Сейчас играет %s." % (title or artist)
 
 
+def profile_possessive(name):
+    """Антон → антона, Маша → маши, Оля → оли."""
+    name = yse_route.norm(name)
+    if name.endswith("а"):
+        return name[:-1] + ("и" if name[-2:-1] in "гкхжчшщ" else "ы")
+    if name.endswith("я"):
+        return name[:-1] + "и"
+    if name.endswith(("й", "ь")):
+        return name[:-1] + "я"
+    return name + "а" if name else ""
+
+
+def profile_said(text):
+    """Имя профиля из ответа «Антон» или «Антона». Пусто — это не выбор человека."""
+    said = yse_route.norm(text)
+    for prefix in ("это ", "я ", "музыка ", "плейлист "):
+        said = said.removeprefix(prefix)
+    names = [yse_route.norm(name) for name in voice_profiles()]
+    if said in names:
+        return said
+    hits = [name for name in names if profile_possessive(name) == said]
+    return hits[0] if len(hits) == 1 else ""
+
+
+def carried_person(person, idle=60):
+    """Для личной музыки можно взять человека, которого только что узнали в этом разговоре."""
+    if person:
+        return person
+    now = time.time()
+    for row in reversed(recent_turns(idle)):
+        name = row.get("person")
+        if not name:
+            continue
+        stamp = row.get("t")
+        if stamp and now - float(stamp) > idle:
+            continue
+        return (name, row.get("score") or 0.0)
+    return None
+
+
 def music_answer(kind, text, person=None, url=None):
     """Пустая строка — музыка пошла, говорить ничего не надо. Иначе текст для ответа."""
     if kind == "play":
         text = music_fill(text)
     mode = yse_route.music_request(text)[0] or kind
+    if not person and (mode in ("likes", "playlist", "mine")
+                       or re.search(r"\b(?:мою волну|моя волна)\b", yse_route.norm(text))):
+        person = carried_person(None)
     path = "/v1/voice"
     if kind in ("like", "dislike"):
         path, text = "/v1/voice-mark", kind
@@ -989,6 +1035,14 @@ def music_answer(kind, text, person=None, url=None):
         return "Яндекс Музыка сейчас не отвечает."
     if error == "плейлист не найден":
         return "Сначала войдите в Яндекс Музыку на странице колонки."
+    if error == "track_choice" and data.get("choices"):
+        choices = data["choices"][:2]
+        _decision.info["music_pending"] = {"slot": "track", "choices": choices}
+        titles = " или ".join("«%s»" % item["title"] for item in choices)
+        return "Включить %s?" % titles
+    if error == "уточните" and kind == "artist":
+        _decision.info["music_pending"] = {"slot": "artist"}
+        return "Если это музыка, назовите исполнителя или скажите «включи песню» и название."
     if kind == "artist":
         return "Уточните устройство или скажите «включи песню» и название."
     return "Не нашла такую музыку."
@@ -1016,8 +1070,40 @@ def player_argv(channels):
                        "aplay -D \"$dev\" -f S16_LE -r 48000 -c %d -t raw -") % channels]
 
 
+@contextlib.contextmanager
+def linux_dialog():
+    """Музыка остаётся тихой до конца обработки фразы, включая ASR, поиск и озвучку."""
+    if os.environ.get("YSE_PLAY") == "http":
+        yield
+        return
+    sid = uuid.uuid4().hex[:16]
+    status, result = music_ask("/v1/duck", "begin:" + sid, timeout=0.5)
+    if status != 200 or not isinstance(result, dict) or not result.get("ok"):
+        yield
+        return
+    done = threading.Event()
+
+    def keep():
+        # Страховка на случай аварийного завершения talk. Старый сеанс не
+        # может продлить или снять приглушение уже начавшегося уточнения.
+        while not done.wait(4):
+            music_ask("/v1/duck", "keep:" + sid, timeout=0.5)
+
+    _voice_ctx.linux_mix = True
+    _voice_ctx.music = bool(result.get("playing"))
+    _voice_ctx.follow_opened = False
+    try:
+        threading.Thread(target=keep, daemon=True).start()
+        yield
+    finally:
+        done.set()
+        action = "follow:" if _voice_ctx.follow_opened else "end:"
+        del _voice_ctx.linux_mix, _voice_ctx.music, _voice_ctx.follow_opened
+        music_ask("/v1/duck", action + sid, timeout=0.5)
+
+
 def play_raw(chunks, channels):
-    """s16le 48 кГц кусками. Музыка тише всё время ответа и ещё 5 секунд после него."""
+    """Фон регулирует Android либо музыкальный поток Linux, не системная громкость."""
     started = time.time()
     sent = 0
     quiet = {"run": True}
@@ -1036,16 +1122,32 @@ def play_raw(chunks, channels):
     with turn_lock:
         if turn["cut"]:
             return 1
+        max_reply = os.environ.get("YSE_PLAY") == "http" and bool(turn.get("sid"))
+        local_mix = (max_reply and getattr(_voice_ctx, "local_mix", False)) or getattr(_voice_ctx, "linux_mix", False)
         play = subprocess.Popen(args, stdin=subprocess.PIPE)
         turn["procs"] = [play]
     try:
-        music_post("/v1/duck", "down")
-        threading.Thread(target=keep_quiet, daemon=True).start()
+        # Только реально играющий плеер подтверждает down. Запоминаем решение
+        # до конца ответа: смена трека не должна менять уровень посреди фразы.
+        over_music = False
+        if local_mix:
+            # Источник продолжает играть; громкость фоновой дорожки уже снижена.
+            over_music = _voice_ctx.music
+        elif max_reply:
+            status, duck = music_ask("/v1/duck", "down", timeout=3)
+            over_music = status == 200 and isinstance(duck, dict) and duck.get("ok") is True
+        else:
+            music_post("/v1/duck", "down")
+        if not local_mix:
+            threading.Thread(target=keep_quiet, daemon=True).start()
         for chunk in chunks:
             if turn["cut"]:
                 raise BrokenPipeError
-            play.stdin.write(yse_life.quiet(chunk))
+            # Ночью поверх музыки сохраняем исходный голос, в тишине — ночной уровень.
+            play.stdin.write(chunk if over_music else yse_life.quiet(chunk))
             play.stdin.flush()
+            if not sent and chunk:
+                voice_event("first_pcm", local_mix=local_mix, over_music=over_music)
             sent += len(chunk)
         play.stdin.close()
         while play.poll() is None:
@@ -1059,7 +1161,8 @@ def play_raw(chunks, channels):
             play.kill()
             play.wait(timeout=5)
         log("pace %.1f %.1f" % (sent / (96000.0 * channels), time.time() - started))
-        voice_event("playback", frames=sent // (channels * 2), rc=play.returncode, cut=turn["cut"])
+        voice_event("playback", frames=sent // (channels * 2), rc=play.returncode,
+                    cut=turn["cut"], over_music=over_music)
         if not turn["cut"]:
             yse_life.note_output(bool(sent) and play.returncode == 0)
         return 1 if turn["cut"] else (play.returncode or 0)
@@ -1076,7 +1179,7 @@ def play_raw(chunks, channels):
             turn["procs"] = []
         with lock:
             quiet["run"] = False
-            if not turn["cut"]:
+            if not local_mix and not turn["cut"]:
                 # Ответ уже доигран. Музыка возвращается только через 5 секунд.
                 music_post("/v1/duck", "hold")
 
@@ -1109,7 +1212,7 @@ def volume_command(phrase):
         return ("step", -big)
     if not re.search(r"громкост|звук", t) or len(t.split()) > 7:
         return None
-    if re.search(r"максим|на полную", t):
+    if re.search(r"максим|на полную|на всю\b", t):
         return ("set", 100)
     if re.search(r"миним", t):
         return ("set", 10)
@@ -1256,7 +1359,7 @@ def remember(phrase, asked, answer, route, person, spent):
                 "route": route, "person": person[0] if person else "",
                 "score": round(person[1], 3) if person else None}
     pending = getattr(_decision, "info", {}).get("music_pending")
-    if route == "music" and pending:
+    if route in ("music", "plan") and pending:
         turn_row["music_pending"] = pending
     with dialog_lock:
         dialog["turns"] = (recent_turns() + [turn_row])[-20:]
@@ -1352,6 +1455,37 @@ def room_follow(phrase, areas):
         return ""
     last = turns[-1]
     return yse_route.continue_room(phrase, areas, last.get("asked") or "", last.get("assistant") or "")
+
+
+def dismiss_dialog(phrase):
+    """Закончить разговор, но не останавливать музыку, как при команде «стоп»."""
+    return bool(re.fullmatch(
+        r"(?:(?:да|ну|все|уже|ой|э|е) )*(?:"
+        r"(?:иди|пошел|пошла) (?:ты )?(?:н|на|на х[а-я]*|нах[а-я]*|на фиг|нафиг|к черту|лесом)|"
+        r"(?:отстань|отвали)(?: от меня)?|достал[аи]?|задолбал[аи]?|"
+        r"(?:вот )?(?:ты )?(?:дура|дурак|дебил|дебилка|идиот|идиотка))", spoken(phrase)))
+
+
+def short_dialog(phrase, person):
+    """Возвращает локальный ответ или уточнённый вопрос, но никогда не повторяет действие."""
+    text = yse_route.norm(phrase)
+    repeat = text in ("что", "что что", "повтори ответ", "что ты сказала", "что ты сказал")
+    variant = re.fullmatch(r"(?:скажи |назови )?(?:мне )?(?:ответ|вариант) ([абвгд])", text)
+    if not repeat and not variant:
+        return "", phrase
+    who = person[0] if person else ""
+    for row in reversed(recent_turns(60)[-4:]):
+        if row.get("person", "") != who or time.time() - row.get("t", 0) > 60:
+            break
+        if row.get("route") == "clarify":
+            continue
+        if repeat and row.get("assistant"):
+            return row["assistant"], phrase
+        if variant and row.get("route") in ("google", "llm", "yandex", "news") and row.get("user"):
+            return "", ("По предыдущему вопросу «%s» объясни вариант %s. "
+                        "Если вариантов не было, попроси назвать их.") % (row["user"][:250], variant[1].upper())
+        break
+    return ("Повторите вопрос, пожалуйста." if repeat else "Скажите сам вопрос и варианты ответа."), phrase
 
 
 HA_JOIN = re.compile(r"\s*(?:,|\bа также\b|\bа потом\b|\bпотом\b|\bзатем\b|\bи\b)\s*")
@@ -2129,15 +2263,20 @@ def voices_change(body):
 def open_follow():
     """После ответа послушать продолжение. Макс — по HTTP, Linux — файлом follow.go."""
     if FOLLOW_SECONDS <= 0:
-        return
+        return False
     if os.environ.get("YSE_PLAY") == "http":
         result = column_json("POST", "/api/follow", {}, timeout=2)
         voice_event("follow_request", accepted=bool(isinstance(result, dict) and result.get("ok")))
         log("follow requested http" if isinstance(result, dict) and result.get("ok")
             else "follow request failed http")
-        return
-    speaker_text("touch %s/follow.go && echo %d > %s/hear.go" % (ROOT, int(time.time() * 1000), ROOT))
+        return bool(isinstance(result, dict) and result.get("ok"))
+    status = speaker_text("touch %s/follow.go && echo %d > %s/hear.go && echo ok" %
+                          (ROOT, int(time.time() * 1000), ROOT))
+    if getattr(_voice_ctx, "linux_mix", False):
+        _voice_ctx.follow_opened = status == "ok"
+    voice_event("follow_request", accepted=status == "ok")
     log("follow open")
+    return status == "ok"
 
 
 def enroll_listen():
@@ -2347,30 +2486,17 @@ def _stem_hit(word, key):
     return same >= 3 and same >= min(len(key) - 1, 4)
 
 
-def named_message(phrase):
-    """«Катя, давай в standoff» — имя другой колонки без глагола «передай». Вопрос и команда дома не сообщение."""
-    words = phrase.split()
-    if not words or words[0] in yse_route.QUESTION or yse_route.command_verb(phrase):
-        return [], ""
-    hits = []
-    for peer in peers():
-        keys = yse_route.tokens((peer.get("name") or "") + " " + (peer.get("area") or ""))
-        if any(yse_route.same(words[0], key) for key in keys):
-            hits.append(peer)
-    if len(hits) != 1:
-        return [], ""
-    rest = " ".join(words[1:]).strip()
-    if not rest:
-        return [], ""
-    return hits, rest
-
-
 def message_parse(phrase):
     """«передай в спальню, что ужин готов» → ([колонки], текст). ([], "") — фраза не про сообщение."""
     t = " ".join(phrase.lower().replace("ё", "е").replace(",", " ").replace(":", " ").split())
     m = MESSAGE_VERB.match(t)
     if not m:
-        return named_message(t)
+        return [], ""
+    # «Скажи Ваня Дмитриенко» не означает «отправь фамилию Ване».
+    if m[1] in ("скажи", "скажите") and not re.match(
+            r"^(?:всем|везде|сообщение)\b|^(?:во?|на|для|через) (?:колонк\w+|комнат\w+)\b|"
+            r"^(?:во? |на )?\S+ (?:что|чтобы|чтоб)\b", m[2]):
+        return [], ""
     words = m.group(2).split()
     all_peers = peers()
     targets = []
@@ -2605,14 +2731,35 @@ def music_follow(phrase, person):
     if not pending:
         return None
     t = yse_route.norm(phrase)
+    if pending["slot"] in ("artist", "track"):
+        if not getattr(_decision, "info", {}).get("follow"):
+            return None
+        if person and rows[-1].get("person") not in ("", None, person[0]):
+            return None
+        if pending["slot"] == "track":
+            choices = pending["choices"]
+            number = {"первую": 0, "первая": 0, "первый": 0, "вторую": 1, "вторая": 1, "второй": 1}
+            answer = t.removeprefix("включи ").removesuffix(" пожалуйста")
+            if len(choices) == 1 and answer == "да":
+                answer = "первую"
+            for i, item in enumerate(choices):
+                if number.get(answer) == i or answer == yse_route.norm(item["title"]):
+                    return "включи песню " + yse_route.norm(item["artist"] + " " + item["title"]), "", pending["base"]
+            return None
+        if (yse_route.intent(t) != "dialog" or not 1 <= len(t.split()) <= 5
+                or t in ("нет", "да", "отмена", "не надо", "спасибо", "хватит", "все", "потом")
+                or yse_route.is_transport(t) or yse_route.is_mark(t) or home_noun(t)
+                or not music_name_words(t) or climate_kind(t) or yse_route.place_slots(t)):
+            return None
+        return "включи " + t, "", pending["base"]
     if (not t or t in ("да", "нет", "отмена", "не надо", "плейлист") or len(t.split()) > 8
             or yse_route.is_transport(t) or yse_route.leading_verb(t) or yse_route.command_verb(t) or home_noun(t)
             or climate_kind(t) or (yse_route.intent(t) == "media" and not t.startswith("плейлист "))
             or yse_route.intent(t) in ("question", "deny", "message", "call")):
         return None
     if pending["slot"] == "profile":
-        name = t.removeprefix("это ").removeprefix("я ")
-        if name not in {yse_route.norm(n) for n in voice_profiles()}:
+        name = profile_said(t)
+        if not name:
             return None
         return pending["text"], name, pending["base"]
     if yse_route.is_mark(t) and t != "мне нравится":
@@ -2627,17 +2774,23 @@ def run_plan(phrase, person, started):
     role = yse_route.intent(phrase)
     if role == "question" and not climate_kind(phrase):
         return False
-    follow = music_follow(phrase, person)
+    full_level = yse_route.FULL_LEVEL.fullmatch(yse_route.norm(phrase))
+    follow = None if full_level else music_follow(phrase, person)
     if not follow and (yse_route.is_transport(phrase) or yse_route.is_mark(phrase)):
         return False
     entities, areas, ok = house_catalog()
     rooms = areas if isinstance(areas, yse_route.Rooms) else yse_route.Rooms(areas)
     speaker_area = rooms.assigned(SELF_NAME, os.environ.get("YSE_AREA", ""))
+    others = peers()
     peer_rows = [{"area": rooms.assigned(item["name"], item.get("area") or ""), "base": item["port"] - 2}
-                 for item in peers()]
+                 for item in others]
     asked = phrase
     if follow:
         asked = follow[0]
+    elif full_level:
+        rows = recent_turns(25)
+        if rows and rows[-1].get("person", "") == (person[0] if person else ""):
+            asked = yse_route.brightness_follow(phrase, rows[-1]) or phrase
     elif role != "media":
         asked = room_follow(phrase, areas) or ha_rewrite(phrase) or phrase
     if re.search(r"\b(?:яркость|положение|открой|закрой|задвинь|прикрой)\b", asked.lower()):
@@ -2652,9 +2805,19 @@ def run_plan(phrase, person, started):
                 and "не" not in yse_route.tokens(phrase)):
             asked = candidate
     if follow:
-        actions = [{"op": "music", "text": asked, "base": follow[2], "reason": "music_follow"}]
+        op = "artist" if yse_route.intent(asked) == "command" else "music"
+        actions = [{"op": op, "text": asked, "base": follow[2], "reason": "music_follow"}]
     else:
         actions = yse_route.plan(asked, entities, areas, speaker_area, peer_rows, music_topic())
+        # «Включи Ваня Дмитриенко»: совпадает только имя колонки, а не
+        # устройство целиком. Разрешён лишь точный поиск артиста, без смены комнаты.
+        words = yse_route.norm(asked).split()
+        if (role == "command" and len(words) == 3 and words[0] in ("включи", "запусти")
+                and any(yse_route.norm(name) == words[1] for name in [SELF_NAME, *(p["name"] for p in others)])
+                and not home_noun(asked) and not yse_route.place_slots(asked)
+                and not any(yse_route.item_has(words[2], item) for item in entities)
+                and all(a["op"] in ("say", "artist") for a in actions or [])):
+            actions = [{"op": "artist", "text": asked, "reason": "artist_name"}]
     if not ok and (role == "command" or implicit_home) and not any(a["op"] == "stop" for a in actions or []):
         actions = [{"op": "say", "reason": "catalog_unavailable", "speech": "Каталог дома пока недоступен."}]
     elif not actions and implicit_home:
@@ -2663,7 +2826,8 @@ def run_plan(phrase, person, started):
         return False
     for action in actions:
         if action["op"] == "artist" and (not ok or home_noun(asked) or
-                any(yse_route.item_has(w, row) for w in yse_route.content(asked) for row in entities)):
+                (not follow and action.get("reason") != "artist_name" and
+                 any(yse_route.item_has(w, row) for w in yse_route.content(asked) for row in entities))):
             actions = [{"op": "say", "reason": "no_device", "speech": "Уточните устройство и комнату."}]
             break
     _decision.info = dict(getattr(_decision, "info", {}), catalog=ok, context=asked != phrase, area=speaker_area,
@@ -2681,7 +2845,7 @@ def run_plan(phrase, person, started):
             failed = []
             for item in action.get("entities") or []:
                 field = action.get("field")
-                if field:
+                if field and field in item["services"]:
                     done = ha_service(item["domain"], item["services"][field], item["id"], field, action["value"])
                 else:
                     done = ha_service(item["domain"], yse_route.action_service(item, action["on"]), item["id"])
@@ -2695,15 +2859,20 @@ def run_plan(phrase, person, started):
             music_post("/v1/ctrl", "stop", url=_music_url(action.get("base")))
         elif op in ("music", "artist"):
             url = _music_url(action.get("base"))
-            kind = ("artist", asked) if op == "artist" else music_kind(action.get("text") or "")
+            kind = ("artist", action["text"]) if op == "artist" else music_kind(action.get("text") or "")
             if kind[0] == "ask_playlist":
                 said = "Какой плейлист включить?"
                 _decision.info["music_pending"] = {"slot": "playlist", "base": action.get("base")}
             elif kind[0] in ("list", "mine", "play", "artist"):
                 voice = (follow[1], 0) if follow and follow[1] else person
                 said = music_answer(*kind, voice, url=url)
+                if op == "artist" and action.get("value") == 100 and not said:
+                    if set_volume(100) < 0:
+                        said = "Музыка включена, но громкость изменить не удалось."
                 if _decision.info.get("music", {}).get("error") == "voice_required":
                     _decision.info["music_pending"] = {"slot": "profile", "base": action.get("base"), "text": kind[1]}
+                if _decision.info.get("music_pending"):
+                    _decision.info["music_pending"]["base"] = action.get("base")
                 route = "plan" if said and op == "artist" else "music"
             else:
                 said = "Какую музыку включить?"
@@ -2776,17 +2945,34 @@ def claim_keep(phrase, rms, captured=None):
 
 def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
     role = yse_route.intent(phrase)
+    if dismiss_dialog(phrase):
+        _decision.info = {"intent": "dismiss", "follow": follow}
+        turn["cut"] = True
+        remember(phrase, phrase, "", "dismiss", person, 0)
+        return True
+    call = yse_life.intercom.command(phrase, role, getattr(_voice_ctx, "direct", False) and not follow)
+    if call is not None:
+        role = "call"
     _decision.info = {"intent": role, "provider": nn, "follow": follow}
     if role in ("deny", "call", "message"):
         started = time.time()
         if role == "deny":
             text = "Хорошо, ничего не меняю."
         elif role == "call":
-            text = "Звонки пока недоступны. Могу передать голосовое сообщение."
+            text = call
         else:
             text = message_command(phrase)
         ok = speak(text, person_token() or DEMO_TOKEN)
+        if role == "call":
+            # Окно звонка открывает только intercom после согласия и сигнала.
+            turn["cut"] = True
         remember(phrase, phrase, text, role, person, time.time() - started)
+        return ok
+    clarification, question = short_dialog(phrase, person)
+    if clarification:
+        started = time.time()
+        ok = speak(clarification, person_token() or DEMO_TOKEN)
+        remember(phrase, phrase, clarification, "clarify", person, time.time() - started)
         return ok
     turn["phrase"] = phrase if climate_kind(phrase) == "weather" else ""
     if turn["phrase"]:
@@ -2795,7 +2981,7 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
         _WX["facts"] = None
         threading.Thread(target=weather_prefetch, args=(phrase,), daemon=True).start()
     started = time.time()
-    asked = phrase
+    asked = question
     tokens = []
     own = person_token()
     if own:
@@ -2807,8 +2993,8 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
     route = ""
     climate = climate_kind(phrase)
     life = None
-    informational = role == "question" and bool(re.search(
-        r"\b(?:включ|выключ|постав|запус|отключ|переда|удал|отмен|откр|закр|игра)[а-яё]*\b", phrase.lower()))
+    informational = question != phrase or (role == "question" and bool(re.search(
+        r"\b(?:если|включ|выключ|постав|запус|отключ|переда|удал|отмен|откр|закр|игра)[а-яё]*\b", phrase.lower())))
     try:
         if not informational:
             life = yse_life.command(phrase)
@@ -2857,8 +3043,13 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
     elif music_now_ask(phrase):
         route = "music"
         text = music_now_text()
-    elif run_plan(phrase, person, started):
+    elif question == phrase and run_plan(phrase, person, started):
         return True
+    elif follow and role == "dialog" and len(yse_route.tokens(phrase)) == 1 and music_name_words(phrase) and (
+            previous := recent_turns(25)) and previous[-1].get("route") in ("volume", "unclear"):
+        # После изменения громкости одно слово не означает запрос биографии.
+        text = "Что сделать? Для музыки скажите «включи» и имя исполнителя."
+        route = "unclear"
     elif role != "question" and music_kind(phrase)[0] in ("like", "dislike"):
         text = music_answer(*music_kind(phrase), person)
         if not text:
@@ -2885,7 +3076,7 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
     elif needs_web(phrase):
         # Новости и свежие факты не отдаём помощнику дома: он принимает их за команду.
         route = "web"
-    elif nn == "ha":
+    elif nn == "ha" and not informational:
         route = "ha-assist"
         matched, text = ha_ask(phrase, "default")
         if matched is None:
@@ -2916,7 +3107,7 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
         remember(phrase, asked, "", "stray", person, time.time() - started)
         return False
     if not text and nn == "google" and route != "web":
-        outcome = speak_google(phrase, person, used)
+        outcome = speak_google(question, person, used)
         if outcome[0] == "pending":
             text = outcome[1]
             route = "google"
@@ -2928,7 +3119,7 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
             remember(phrase, asked, text, route, person, time.time() - started)
             return ok
     if not text and nn == "openai" and route != "web":
-        outcome = speak_llm(phrase, person, used)
+        outcome = speak_llm(question, person, used)
         if outcome[0] == "web":
             log("llm unsure -> web: %s" % outcome[1][:80])
             text = ""
@@ -2950,7 +3141,7 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
             route = "news"
     if not text:
         route = route or "yandex"
-        asked = with_context(phrase, follow)
+        asked = with_context(phrase, follow) if question == phrase else question
         log("ask %s%s%s" % (route, " follow" if follow else "", " glued" if asked != phrase else ""))
         for token in tokens:
             fresh = not (vins_state["req"] and vins_state["token"] == token
@@ -3178,8 +3369,8 @@ def cut_chime(pcm):
     return samples[(loud[-1] + 2) * step:].tobytes()
 
 
-def louder(pcm):
-    """Тихую запись поднимаем до -6 дБ по пику, не больше чем в 16 раз; по краям тишина для распознавания."""
+def normalize_pcm(pcm):
+    """Тихую запись поднимаем до -6 дБ по пику, не больше чем в 16 раз."""
     samples = array.array("h")
     samples.frombytes(pcm[:len(pcm) // 2 * 2])
     if not samples:
@@ -3188,7 +3379,12 @@ def louder(pcm):
     gain = min(16.0, 16000.0 / peak)
     if gain > 1.05:
         samples = array.array("h", (int(max(-32768, min(32767, s * gain))) for s in samples))
-    return b"\0" * 8000 + samples.tobytes() + b"\0" * 16000
+    return samples.tobytes()
+
+
+def louder(pcm):
+    """По краям тишина для распознавания."""
+    return b"\0" * 8000 + normalize_pcm(pcm) + b"\0" * 16000 if pcm else pcm
 
 
 def wav_bytes(pcm):
@@ -3427,6 +3623,8 @@ def llm_prepare(phrase, person, stream, endpoint="", mode="openai"):
     if mode == "google":
         turns = []
         for row in reversed(recent_turns(GLUE_IDLE)[-4:]):
+            if row.get("route") == "clarify" and row.get("person", "") == (person[0] if person else ""):
+                continue
             if (row.get("route") not in ("google", "news") or not row.get("assistant")
                     or row.get("person", "") != (person[0] if person else "")
                     or time.time() - row.get("t", 0) > GLUE_IDLE):
@@ -3506,14 +3704,17 @@ def llm_deltas(resp):
     """Куски ответа: поток data: или один JSON, если сервер поток не умеет."""
     buf = b""
     mode = ""
+    # HTTPResponse.read(n) ждёт n байт или EOF. В SSE одна готовая
+    # фраза часто короче 512 байт и должна сразу уйти в синтез.
+    read_chunk = getattr(resp, "read1", resp.read)
     while True:
-        chunk = resp.read(512)
+        chunk = read_chunk(4096)
         if not chunk:
             break
         buf += chunk
         if not mode:
             stripped = buf.lstrip()
-            if not stripped:
+            if not stripped or b"data:".startswith(stripped):
                 continue
             mode = "sse" if stripped.startswith(b"data:") else "json"
         if mode != "sse":
@@ -3553,7 +3754,7 @@ def llm_deltas(resp):
                 yield piece
 
 
-def llm_sentences(resp, box, started, turns):
+def llm_sentences(resp, box, started, turns, sentence_stream=False):
     """Отдаёт фразы по мере записи. Первую законченную фразу проверяет: вдруг это отказ и нужен поиск."""
     raw = ""
     committed = 0
@@ -3564,7 +3765,10 @@ def llm_sentences(resp, box, started, turns):
             raw += piece
             cleaned = clean_llm(raw)
             box["text"] = cleaned
-            ready, new_committed = pull_sentences(cleaned, committed, False)
+            # Google уже разбил поток по целым предложениям. Не ждём
+            # пробела из следующего события; у токенных моделей оставляем буфер.
+            complete = sentence_stream and bool(re.search(r'[.!?][»”")\]]*$', cleaned))
+            ready, new_committed = pull_sentences(cleaned, committed, complete)
             if not gated:
                 if not ready and len(cleaned) < 120:
                     continue
@@ -3576,6 +3780,7 @@ def llm_sentences(resp, box, started, turns):
             for sent in ready:
                 if not logged:
                     log("llm first %.1fs" % (time.time() - started))
+                    voice_event("first_sentence", elapsed_ms=round((time.time() - started) * 1000))
                     logged = True
                 yield sent
         cleaned = clean_llm(raw)
@@ -3852,7 +4057,7 @@ def speak_google(phrase, person, used):
     req, err, turns = llm_prepare(phrase, person, True, GOOGLE_URL, "google")
     if req is None:
         return ("pending", err)
-    outcome = speak_llm_request(req, turns, used, 50)
+    outcome = speak_llm_request(req, turns, used, 50, sentence_stream=True)
     if outcome[0] == "web":
         return ("pending", outcome[1])
     return outcome
@@ -3871,11 +4076,11 @@ def drop_chrome(text):
     parts = []
     button = re.compile(r"перейти к (?:предыдущему|следующему) запросу", re.I)
     for raw in re.split(r"(?<=[.!?…])\s+", text or ""):
-        line = " ".join(button.sub(" ", raw).split()).strip(" .…!?\"'«»:")
+        line = " ".join(button.sub(" ", raw).split())
         line = re.sub(r"^выполняю поиск\s*", "", line, flags=re.I).strip()
         if not line:
             continue
-        low = line.lower().replace("ё", "е")
+        low = line.lower().replace("ё", "е").strip(" .…!?\"'«»:")
         if low in ("показать все", "показать ещё", "показать еще", "режим ии", "ещё", "еще",
                    "колонка", "вопрос", "ответ", "выполняю поиск"):
             continue
@@ -3905,7 +4110,7 @@ _SPEAK_FAIL = (
 )
 
 
-def speak_llm_request(req, turns, used, timeout):
+def speak_llm_request(req, turns, used, timeout, sentence_stream=False):
     started = time.time()
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
@@ -3917,7 +4122,7 @@ def speak_llm_request(req, turns, used, timeout):
         return ("web", "Нейросеть не отвечает.")
     else:
         box = {"text": "", "web": False}
-        gen = llm_sentences(resp, box, started, turns)
+        gen = llm_sentences(resp, box, started, turns, sentence_stream)
         try:
             first = next(gen, None)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -3954,7 +4159,7 @@ def speak_llm_request(req, turns, used, timeout):
                     except OSError:
                         pass
                 body = " ".join(bits).strip()
-                if body and len(answer_left(body, turn.get("phrase") or "")) < 8:
+                if body and not answer_left(body, turn.get("phrase") or "").strip(" .…!?"):
                     body = ""
                 if not body and turn.get("phrase"):
                     facts = weather_ready(turn["phrase"])
@@ -4750,6 +4955,18 @@ class SpeechEnd:
         self.speech_ms = 0
         self.last_speech = -1
         self.started = False
+        self.envelope = 0.0
+        self.peak = 0.0
+        self.max_prob = 0.0
+        self.vad_gain = 1.0
+        self.stream_gain = 1.0
+
+    def trace(self):
+        if QUIET_MIDI:
+            voice_event("levels", peak=int(self.peak), floor=round(self.floor, 2),
+                        vad_gain=round(self.vad_gain, 1), stream_gain=round(self.stream_gain, 1),
+                        max_prob=round(self.max_prob, 3), speech_ms=self.speech_ms,
+                        settle=self.settle_ms)
 
     def level(self, pcm):
         samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32)
@@ -4783,21 +5000,38 @@ class SpeechEnd:
         # Пик кадра поднимаем к 0.25, но не больше ×12 — без жёсткой обрезки громкой речи.
         peak = float(self.np.max(self.np.abs(samples))) if len(samples) else 1.0
         gain = min(12.0, 8000.0 / max(peak, 1.0))
+        if QUIET_MIDI:
+            # На Midi после VQE фон ~2, пик тихого голоса бывает всего 20–70 из 32768.
+            # Мгновенный ограничитель и медленное восстановление, без выравнивания
+            # каждого слога. ASR и Silero получают отдельные копии, исходный PCM не меняем.
+            self.peak = max(self.peak, peak)
+            self.envelope = max(peak, self.envelope * 0.96, 1.0)
+            self.vad_gain = gain = min(384.0, 26000.0 / self.envelope)
+            self.stream_gain = max(1.0, min(32.0, 24000.0 / self.envelope))
+            pcm = (samples * self.stream_gain).astype("<i2").tobytes()
         speech = self.speech(self.np.clip(samples * gain, -32767, 32767) / 32768.0, level)
+        if speech is None:
+            # 20 мс входа не всегда дают полный блок Silero (32 мс). Это не тишина.
+            return pcm, self.ended(at)
+        step = 32 if QUIET_MIDI and self.session is not None else 20
         if speech:
-            self.speech_ms += 20
+            self.speech_ms += step
             if self.speech_ms >= 120:
                 self.started = True
             self.last_speech = at
         elif not self.started:
-            self.speech_ms = max(0, self.speech_ms - 20)
+            self.speech_ms = max(0, self.speech_ms - step)
         return pcm, self.ended(at)
 
     def speech(self, samples, level):
         if self.session is None:
+            if QUIET_MIDI:
+                return level > max(5.0, self.floor * 2.5)
             return level > max(60.0, self.floor * 2.5)
         np = self.np
         self.rest = np.concatenate((self.rest, samples))
+        if QUIET_MIDI and len(self.rest) < 512:
+            return None
         hit = False
         while len(self.rest) >= 512:
             chunk = self.rest[:512].reshape(1, 512)
@@ -4806,7 +5040,9 @@ class SpeechEnd:
                 "input": np.concatenate((self.context, chunk), axis=1),
                 "state": self.state, "sr": np.array(16000, dtype=np.int64)})
             self.context = chunk[:, -64:]
-            hit = hit or float(out[0][0]) >= 0.35
+            probability = float(out[0][0])
+            self.max_prob = max(self.max_prob, probability)
+            hit = hit or probability >= 0.35
         return hit
 
     def ended(self, at):
@@ -4892,6 +5128,7 @@ async def listen_yandex(sock, head, token, audio, result):
                 reader.cancel()
         elif reader.exception():
             raise reader.exception()
+    ends.trace()
     result["spoke"] = ends.started
 
 
@@ -4929,6 +5166,7 @@ def listen_local(sock, head):
                 break
         if over:
             break
+    ends.trace()
     return ends.started, bytes(audio)
 
 
@@ -5006,6 +5244,10 @@ class ListenHandler(socketserver.BaseRequestHandler):
                 line += part
         except OSError:
             return
+        direct = line.startswith(b"YSE1 ") and self.client_address[0] == os.environ.get("YSE_SPEAKER")
+        if yse_life.intercom.current() and not direct:
+            finish_listen(sock)
+            return
         if line.startswith(b"YSE1"):
             try:
                 import yse_peer
@@ -5017,8 +5259,8 @@ class ListenHandler(socketserver.BaseRequestHandler):
         follow = fields.get("follow") == "1"
         is_max = os.environ.get("YSE_PLAY") == "http"
         ack = is_max and line.startswith(b"YSE1 ") and fields.get("ack") == "1"
-        if is_max:
-            sid = fields.get("sid", "")
+        if is_max or QUIET_MIDI:
+            sid = fields.get("sid", "") if is_max else ""
             if not re.fullmatch("[a-f0-9]{16}", sid):
                 sid = uuid.uuid4().hex[:16]
             with _listen_lock:
@@ -5028,7 +5270,9 @@ class ListenHandler(socketserver.BaseRequestHandler):
                 _voice_ctx.sid = sid
                 _voice_ctx.start = time.monotonic()
                 _voice_ctx.cancel = _listening[sid] = threading.Event()
-            voice_event("open", follow=follow, ack=ack)
+            _voice_ctx.local_mix = ack and fields.get("mix") == "1"
+            _voice_ctx.music = fields.get("music") == "1"
+            voice_event("open", follow=follow, ack=ack, local_mix=_voice_ctx.local_mix, music=_voice_ctx.music)
         first = b""
         if ack:
             try:
@@ -5047,7 +5291,13 @@ class ListenHandler(socketserver.BaseRequestHandler):
             yse_life.note_wake()
         head = {"lag": int(fields.get("lag", "0") or 0), "chime": fields.get("chime", "1") == "1",
                 "wait": int(FOLLOW_SECONDS * 1000) if follow else 5000,
-                "settle": 700 if follow and not is_max else 0, "first": first}
+                "settle": 700 if follow and not (is_max or QUIET_MIDI) else 0, "first": first}
+        with linux_dialog():
+            if direct and yse_life.intercom.listen(sock, head, follow):
+                return
+            self.recognize_turn(sock, head, follow, is_max, direct, connected)
+
+    def recognize_turn(self, sock, head, follow, is_max, direct, connected):
         settings = speaker_settings()
         engine = stt_engine(settings)
         if phrase_cancelled():
@@ -5108,7 +5358,11 @@ class ListenHandler(socketserver.BaseRequestHandler):
             pcm = louder(cut_chime(audio))
             threading.Thread(target=compare_stt, args=(pcm, "yandex", phrase, 0.0, settings.get("wake.txt")),
                              daemon=True).start()
-        answer_heard(phrase, audio, follow, True, connected - min(1500, max(0, head["lag"])) / 1000)
+        _voice_ctx.direct = direct
+        try:
+            answer_heard(phrase, audio, follow, True, connected - min(1500, max(0, head["lag"])) / 1000)
+        finally:
+            _voice_ctx.direct = False
 
 
 class ListenServer(socketserver.ThreadingTCPServer):
@@ -5156,6 +5410,25 @@ class Handler(BaseHTTPRequestHandler):
         speaker_ip()
         path, _, query = self.path.partition("?")
         client = self.client_address[0]
+        if path == "/v1/intercom":
+            if client != "127.0.0.1":
+                self.send_error(403)
+                return
+            event = self.headers.get("X-Event", "")
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                port = int(self.headers.get("X-Port", ""))
+            except ValueError:
+                self.send_error(400)
+                return
+            valid_length = 0 < length <= 32000 * LISTEN_WALL and length % 2 == 0
+            if (event == "voice" and not valid_length) or (event != "voice" and length != 0):
+                self.send_error(400)
+                return
+            pcm = self.rfile.read(length) if length else b""
+            self.send_json({"ok": len(pcm) == length and yse_life.intercom.receive(
+                event, port, self.headers.get("X-Call", ""), pcm)})
+            return
         if path == "/v1/cancel":
             if os.environ.get("YSE_PLAY") != "http" or not _client_ok(client):
                 self.send_error(403)
@@ -5284,8 +5557,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             event = self.rfile.read(length).strip()
+            if event == b"stop":
+                yse_life.intercom.end(yse_life.intercom.current())
             if event == b"wake" and os.environ.get("YSE_PLAY") != "http":
                 # Linux MWW может услышать саму колонку. Сохраняем протокол busy.
+                if not turn["busy"]:
+                    music_ask("/v1/duck", "wake", timeout=0.3)
+                if QUIET_MIDI:
+                    voice_event("wake", sid="speaker", busy=bool(turn["busy"]))
                 threading.Thread(target=speaker_text, daemon=True, args=(
                     "[ -f /tmp/alarm.ring ] && { touch %s/alarm.stop; "
                     "pid=$(cat /tmp/alarm.play 2>/dev/null); [ -n \"$pid\" ] && kill $pid 2>/dev/null; true; }"
@@ -5327,12 +5606,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             pcm = self.rfile.read(length)
             captured = time.time() - len(pcm) / 32000
-            phrase = ""
-            try:
-                phrase = recognize(pcm)
-            except Exception as exc:
-                log("hear fail %s" % type(exc).__name__)
-            ok = answer_heard(phrase, pcm, captured=captured)
+            with linux_dialog():
+                phrase = ""
+                try:
+                    phrase = recognize(pcm)
+                except Exception as exc:
+                    log("hear fail %s" % type(exc).__name__)
+                ok = answer_heard(phrase, pcm, captured=captured)
             data = b'{"ok":true}' if ok else b'{"ok":false}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -5410,7 +5690,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "reason": "duplicate"})
             return
         publish_heard(phrase)
-        with talk_lock:
+        with linux_dialog(), talk_lock:
             with turn_lock:
                 turn["busy"] = True
                 turn["cut"] = False

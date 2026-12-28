@@ -337,8 +337,10 @@ def maybe_run_for_boot(bid: str) -> None:
         DONE_FILE.write_text(bid, encoding="utf-8")
 
 
+RING_MARK = "yse-ring-http-20261224"
 RING_SH = """#!/system/bin/sh
 trap '' HUP
+# yse-ring-http-20261224
 # media volume поднимает Java на каждый щелчок (~0,7 с) и на это время кольцо глухое,
 # поэтому полный поворот почти ничего не менял. Страница колонки отвечает за ~0,02 с.
 # Шаг 10 из 100: короткий поворот, не несколько оборотов.
@@ -359,7 +361,7 @@ while true; do
     *)
       continue ;;
   esac
-  vol=$(wget -q -O - http://127.0.0.1:18080/api/volume 2>/dev/null | vol_of)
+  vol=$(wget -T 2 -q -O - http://127.0.0.1:18080/api/volume 2>/dev/null | vol_of)
   if [ -z "$vol" ]; then
     vol=$(media volume --stream 3 --get 2>/dev/null | sed -n 's/.*volume is \\([0-9][0-9]*\\).*/\\1/p')
   fi
@@ -367,20 +369,38 @@ while true; do
   next=$((vol + step))
   if [ "$next" -lt 0 ]; then next=0; fi
   if [ "$next" -gt 100 ]; then next=100; fi
-  if ! wget -q -O /dev/null --post-data="$next" http://127.0.0.1:18080/api/volume 2>/dev/null; then
+  if ! wget -T 2 -q -O /dev/null --post-data="$next" http://127.0.0.1:18080/api/volume 2>/dev/null; then
     media volume --stream 3 --set "$next" >/dev/null 2>&1
   fi
 done
 """
 
 
+def ring_text() -> str:
+    return RING_SH.replace("\r\n", "\n").replace("\r", "").strip()
+
+
+def stop_ring() -> None:
+    adb_shell(
+        "ps -A -o PID,ARGS | grep yse-ring-adb.sh | grep -v grep | while read pid rest; do kill $pid; done; "
+        "ps -A -o PID,ARGS | grep getevent | grep event2 | grep -v grep | while read pid rest; do kill $pid; done; "
+        "echo RING_STOPPED"
+    )
+    time.sleep(0.3)
+
+
 def ensure_ring() -> None:
-    """Кольцо крутит громкость. Читатель эксплоита до службы звука не достучится."""
-    out = adb_shell("ps -A -o ARGS | grep yse-ring-adb.sh | grep -v grep")
-    if "yse-ring-adb.sh" in out:
+    """Кольцо крутит громкость. Живой старый читатель больше не оставляем."""
+    want = ring_text()
+    got = adb_shell("cat /data/local/tmp/yse-ring-adb.sh 2>/dev/null").replace("\r\n", "\n").replace("\r", "").strip()
+    running = "yse-ring-adb.sh" in adb_shell("ps -A -o ARGS | grep yse-ring-adb.sh | grep -v grep")
+    if running and got == want and RING_MARK in got:
         return
+    if running or (got and got != want):
+        print("ring replace stale", flush=True)
+        stop_ring()
     local = STATE_DIR / "yse-ring-adb.sh"
-    local.write_text(RING_SH.replace("\r\n", "\n").replace("\r", ""), encoding="utf-8", newline="\n")
+    local.write_text(want + "\n", encoding="utf-8", newline="\n")
     code, pushed = run(f"{ADB} push {local} /data/local/tmp/yse-ring-adb.sh", timeout=20)
     if code != 0:
         print("ring push fail", pushed[-200:], flush=True)

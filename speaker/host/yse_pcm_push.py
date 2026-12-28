@@ -7,6 +7,17 @@ import sys
 from urllib.parse import urlparse
 
 
+def reply_timeout(sent, rate, channels):
+    """Секунды ожидания подтверждения: длительность уже отправленного звука и запас."""
+    try:
+        rate_n = max(8000, int(rate))
+        channels_n = max(1, int(channels))
+    except (TypeError, ValueError):
+        rate_n, channels_n = 48000, 1
+    seconds = max(0, int(sent)) / float(rate_n * channels_n * 2)
+    return min(60.0, max(10.0, seconds + 5.0))
+
+
 def main():
     url, rate, channels, role = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
     parsed = urlparse(url)
@@ -25,10 +36,12 @@ def main():
         "\r\n" % (path, host, rate, channels, role)
     )
     sock.sendall(head.encode("ascii"))
+    sent = 0
     while True:
         chunk = sys.stdin.buffer.read(4800 * 4)
         if not chunk:
             break
+        sent += len(chunk)
         sock.sendall(chunk)
     try:
         sock.shutdown(socket.SHUT_WR)
@@ -36,7 +49,8 @@ def main():
             sock.recv(256)
             return 0
         # Макс отвечает только после проигрывания последнего кадра AudioTrack.
-        sock.settimeout(10)
+        # Если звук ушёл быстрее эфира, ждать нужно всю длительность ответа.
+        sock.settimeout(reply_timeout(sent, rate, channels))
         with http.client.HTTPResponse(sock) as response:
             response.begin()
             if response.status != 200:

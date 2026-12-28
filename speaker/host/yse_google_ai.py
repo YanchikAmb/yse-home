@@ -133,6 +133,8 @@ _UI = re.compile(
     r"общее\s*\d+\s*файл|преобразование речи в текст|добавьте файлы,?\s*инструменты|"
     r"микрофон\s*остановить|отправить\s*отправить|какой ответ лучше\?|ваш отзыв поможет|"
     r"ответ а\s*ответ б|ответ [аб] лучше|благодарим за отзыв|что-то пошло не так|"
+    r"ответь по-русски, коротко|двумя предложениями, без списков|учти разговор\.|"
+    r"стиль, не пересказывай|(?:^|\n)(?:человек|колонка|вопрос)[:：]|"
     r"исходный запрос[:：]|задайте (?:ещё |еще )?вопрос(?:\s|$)|"
     r"(?:^|(?<=[.!?…])\s+)(?:если (?:вам |тебе )?(?:интересно|хочется|нужно|хотите)|"
     r"могу (?:ещ[её] |также )?(?:рассказать|подсказать|показать)|хотите (?:узнать|посмотреть)|"
@@ -167,9 +169,10 @@ def folded(text):
     return " ".join((text or "").lower().replace("ё", "е").split())
 
 
-def drop_seen(text, before, earlier=()):
+def drop_seen(text, before, earlier=(), question=""):
     """Строка, которая уже была на странице, — это прошлая вкладка, не новый ответ."""
     old = folded(before)
+    asked = folded(question)
     prior = {folded(item) for item in earlier if item}
     kept = []
     for raw in (text or "").splitlines():
@@ -177,7 +180,8 @@ def drop_seen(text, before, earlier=()):
         if not line:
             continue
         low = folded(line)
-        if old and low in old:
+        # Перенос строки внутри нового ответа может выделить сам вопрос.
+        if old and low in old and not (kept and low == asked):
             continue
         if low in prior or any(len(low) > 12 and low in item for item in prior):
             continue
@@ -243,61 +247,85 @@ def novel(text, prompt):
     return " ".join(word for word in _bare_words(text) if word not in src)
 
 
+_SENTENCE_END = re.compile(r'(?<!\.)[.!?]+[»”")\]]*(?=\s|$)')
+_ABBREVIATION = re.compile(
+    r"\b(?:англ|рус|нем|фр|исп|лат|итал|греч|яп|кит|араб|др|род|ум|им|напр|см|ок|"
+    r"проф|акад|ул|обл|пер|гг?|вв?|тыс|млн|млрд|руб|т|т\.\s*[деп])\.$", re.I)
+
+
+def sentence_ends(text):
+    """В потоке после «Дэвид (англ.» продолжение может прийти следующим снимком."""
+    for end in _SENTENCE_END.finditer(text):
+        prefix = text[:end.end()]
+        if prefix.count("(") > prefix.count(")"):
+            continue
+        if end.group() == "." and (_ABBREVIATION.search(prefix) or re.search(r"\b[А-ЯЁA-Z]\.$", prefix)):
+            continue
+        yield end
+
+
 def fresh_text(tail, prompt):
     """Убирает из страницы куски, которые мы сами только что туда отправили."""
     parts = []
     for raw in (tail or "").splitlines():
         line = " ".join(raw.split()).strip()
-        if not line:
-            continue
-        if prompt and not novel(line, prompt):
+        if not parts and prompt:
+            # Google иногда склеивает старый ответ и новый абзац в одну строку.
+            while line:
+                end = next(sentence_ends(line), None)
+                if not end or folded(line[:end.end()]) not in folded(prompt) or novel(line[:end.end()], prompt):
+                    break
+                line = line[end.end():].lstrip()
+        if not line or (not parts and prompt and not novel(line, prompt)):
             continue
         parts.append(line)
+    while parts and prompt and not novel(parts[-1], prompt):
+        parts.pop()
     return "\n".join(parts).strip()
 
 
 def answer_after(raw, question, before="", prompt=""):
-    """Текст после нового вопроса, которого не было на странице до отправки.
-    Поле ввода внизу тоже содержит вопрос, но после него ответа нет — такое место пропускаем."""
-    q = " ".join((question or "").split())
+    """Начало ответа — за отдельной строкой запроса, а не за его повтором в ответе."""
+    q = folded(question)
     if len(q) < 2:
         return ""
-    marks = [q]
-    for mark in marks:
-        start = 0
-        spots = []
-        while True:
-            at = raw.lower().find(mark.lower(), start)
-            if at < 0:
-                break
-            spots.append(at)
-            start = at + len(mark)
-        for at in reversed(spots):
-            tail = fresh_text(
-                drop_seen(reply_only(answer_body(raw[at + len(mark):].lstrip(" \n:.—…")), ""), before),
-                prompt)
-            fresh = novel(tail, prompt) if prompt else tail
-            if fresh and tail not in (before or ""):
-                return tail
-        if spots:
+    if before and raw.startswith(before + "\n"):
+        raw = raw[len(before):]
+    packed = folded(prompt)
+    marks = {q, "вопрос: " + q, packed}
+    lines = raw.splitlines()
+    # В русской выдаче перед ответом стоит отдельный заголовок со всем запросом.
+    # Он точнее видимой строки вопроса, особенно при повторе в той же вкладке.
+    start = None
+    for i, line in enumerate(lines):
+        mark = folded(without_buttons(line))
+        if mark and mark in marks and start is None:
+            start = i + 1
+        header = re.fullmatch(r'ответ в режиме ии, исходный запрос[:：]\s*["«“](.+)["»”]', mark)
+        if header and header[1] in marks:
+            start = i + 1
+    if start is None:
+        return ""
+    tail = answer_body("\n".join(lines[start:]))
+    tail = drop_seen(reply_only(tail, ""), before, question=q)
+    return fresh_text(tail, prompt or question)
+
+
+def complete_text(text):
+    """Не более двух целых предложений в пределах лимита колонки."""
+    cut = 0
+    for n, end in enumerate(sentence_ends(text)):
+        if n >= 2 or end.end() > 280 or end.group().startswith(".."):
             break
-    return ""
+        cut = end.end()
+    return text[:cut]
 
 
 def stream_delta(said, emitted):
     """Кусок до конца новой фразы. Незаконченное предложение не отдаём — колонка его не скажет."""
-    if not said:
+    if not said or (emitted and not said.startswith(emitted)):
         return ""
-    extra = said[len(emitted):] if emitted and said.startswith(emitted) else (said if not emitted else "")
-    if not extra:
-        return ""
-    cut = -1
-    for i, ch in enumerate(extra):
-        if ch in ".!?…":
-            cut = i
-    if cut < 0:
-        return ""
-    return extra[:cut + 1]
+    return complete_text(said)[len(emitted or ""):]
 
 
 def spoken(text):
@@ -315,7 +343,7 @@ def spoken(text):
             line = re.sub(r"^выполняю поиск\s*", "", line, flags=re.I).strip()
             if not line:
                 continue
-        if re.match(r"^(уточните|краткая сводка|регион\s*/|хотите узнать)", low):
+        if re.match(r"^(краткая сводка|регион\s*/|хотите узнать)", low):
             break
         if line[:1] in "•-*·" or re.match(r"^\d+[.)]\s", line):
             hit_bullet = True
@@ -325,7 +353,8 @@ def spoken(text):
             break
         lines.append(line)
         # За завершённым абзацем Google рисует карточки источников и варианты продолжения.
-        if re.search(r"[.!?…][»”\"]?(?:\s*\[\d+\])?$", line):
+        paragraph = re.sub(r"\s*\[\d+\]$", "", " ".join(lines))
+        if any(end.end() == len(paragraph) for end in sentence_ends(paragraph)):
             break
     body = " ".join(lines) if lines else " ".join(bullets[:3])
     body = re.sub(r"\[(?:Начало|Конец) выделения\]", " ", body, flags=re.I)
@@ -333,43 +362,22 @@ def spoken(text):
     body = re.sub(r"\(\s*\d+[\d.,]*\s*миль[^)]*\)", " ", body)
     body = re.sub(r"\[\d+\]", " ", body)
     body = re.sub(r"\s*[·•]\s*\S+(?:\s+\S+){0,2}\s*$", " ", body)
-    body = re.split(r"(?i)\s+(?:уточните|краткая сводка|регион\s*/)", body)[0]
+    body = re.split(r"(?i)(?<=[.!?])\s+уточните|\s+(?:краткая сводка|регион\s*/)", body)[0]
     body = " ".join(body.split()).lstrip("\"'«»“” ")
-    parts = [p for p in re.split(r"(?<=[.!?…])\s+", body) if p]
-    if len(parts) > 1 and not re.search(r"[.!…][»”\"]?$", parts[1]):
-        parts = parts[:1]
-    out = " ".join(parts[:2]).strip()
-    if len(out) > 280:
-        cut = out[:280]
-        sp = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "), cut.rfind(", "))
-        if sp > 80:
-            cut = cut[:sp + 1]
-        out = cut.strip()
-    return out
+    return complete_text(body)
 
 
-def pack_query(messages):
-    """Вопрос для строки чата и текст самой реплики, по которому узнаём новый ответ на странице.
-    Стиль из system уходит в ту же строку перед вопросом, чтобы характер не потерялся."""
-    style = ""
-    address = ""
+def pack_query(messages, include_history=True):
+    """Только реплики текущего запроса. Системные инструкции остаются локально."""
     turns = []
     for item in messages or []:
         if not isinstance(item, dict):
             continue
         role = item.get("role")
-        content = " ".join(str(item.get("content") or "").split())
-        if not content:
+        if role not in ("user", "assistant") or not isinstance(item.get("content"), str):
             continue
-        if role == "system":
-            if "Стиль: " in content:
-                style = "Стиль, не пересказывай и не отвечай на него: " + content.split("Стиль: ", 1)[1][:2200]
-            mark = "Обращайся к собеседнику только"
-            if mark in content:
-                start = content.find(mark)
-                end = content.find(".", start)
-                if end > start:
-                    address = content[start:end + 1]
+        content = " ".join(item["content"].split())
+        if not content:
             continue
         if role == "user":
             turns.append(("user", content[:400]))
@@ -377,23 +385,21 @@ def pack_query(messages):
             turns.append(("assistant", content[:300]))
     if not turns or turns[-1][0] != "user":
         return "", "", []
-    users = [text for role, text in turns if role == "user"]
-    last = users[-1]
-    bits = [("Человек: " if role == "user" else "Колонка: ") + text for role, text in turns[:-1][-4:]]
-    tail = "Вопрос: " + last
-    head = "Ответь по-русски, коротко, двумя предложениями, без списков. "
-    if address and address in style:
-        style = " ".join(style.replace(address, " ").split())
-    if style:
-        head += style + " "
-    if address:
-        head += address + " "
-    if bits:
-        head += "Учти разговор. " + " ".join(bits) + " "
-    packed = (head + tail).strip()
-    if last not in packed or len(packed) > 3500:
-        room = 3500 - len(tail) - 1
-        packed = ((head[:room] + " " + tail).strip() if room > 0 else tail[:1800])
+    last = turns.pop()[1]
+    if not include_history:
+        return last, last, [last]
+    history = []
+    while len(turns) >= 2 and len(history) < 2:
+        if turns[-2][0] != "user" or turns[-1][0] != "assistant":
+            break
+        history.insert(0, (turns[-2][1], turns[-1][1]))
+        del turns[-2:]
+    users = [user for user, _ in history] + [last]
+    if not history:
+        return last, last, users
+    bits = " ".join("Человек: %s Колонка: %s" % pair for pair in history)
+    packed = ("Ответь по-русски, коротко, двумя предложениями, без списков. "
+              "Учти разговор. %s Вопрос: %s" % (bits, last))
     return packed, last, users
 
 
@@ -546,8 +552,7 @@ class Chat:
                         log("first %.1fs" % (time.time() - t0))
                     emitted += piece
                     emit(piece)
-                    parts = [p for p in re.split(r"(?<=[.!?…])\s+", emitted) if p]
-                    if len(parts) >= 2:
+                    if len(list(sentence_ends(emitted))) >= 2:
                         return "", emitted
                 if text == last:
                     stable += 1
@@ -560,7 +565,7 @@ class Chat:
                                 log("first %.1fs" % (time.time() - t0))
                             emit(rest)
                             emitted += rest
-                        return "", said or emitted or text
+                        return "", said or emitted
                 else:
                     last = text
                     stable = 0
@@ -718,8 +723,7 @@ class Chat:
 
     def _begin_search(self, slot):
         self._bind(slot)
-        question = slot["question"]
-        url = "https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + urllib.parse.quote(question)
+        url = "https://www.google.com/search?hl=ru&gl=ru&udm=50&q=" + urllib.parse.quote(slot["prompt"])
         log("search p%d" % slot["n"])
         try:
             self.page.goto(url, wait_until="commit", timeout=30000)
@@ -728,8 +732,6 @@ class Chat:
             self._fail(slot, "empty")
             return
         self.accept_cookies()
-        slot["before"] = ""
-        slot["prompt"] = question
         slot["mode"] = "wait"
         slot["typed"] = False
         slot["deadline"] = time.time() + WAIT_S
@@ -752,10 +754,11 @@ class Chat:
             job["out"] = self.debug()
             job["done"].set()
             return True
-        slot = self._for_speaker(job.get("speaker") or "")
+        speaker = job.get("speaker") or ""
+        slot = self._for_speaker(speaker)
         if slot is None or slot["job"] is not None:
             return False
-        packed, question, users = pack_query(job["messages"])
+        packed, question, users = pack_query(job["messages"], include_history=bool(speaker))
         if not packed:
             job["out"] = "Повторите вопрос."
             if job.get("stream"):
@@ -765,16 +768,18 @@ class Chat:
             return True
         slot["job"] = job
         slot["question"] = question
+        # В живой диалог вводим только вопрос. Для нового поиска и повтора
+        # храним контекст из этого задания, не из предыдущего владельца вкладки.
+        slot["prompt"] = packed
         slot["users"] = users
         slot["emitted"] = ""
         slot["last"] = ""
         slot["stable"] = 0
         self._bind(slot)
-        speaker = job.get("speaker") or ""
         follow = (speaker and speaker == slot["owner"] and len(users) > 1 and users[-2] == slot["previous"]
                   and time.time() - slot["last_done"] < CONTEXT_TTL)
+        slot["before"] = self.extract() if slot["last_done"] else ""
         slot["owner"] = speaker
-        slot["before"] = self.extract() if follow else ""
         if follow and "udm=50" in (self.page.url or "") and self.type_follow(question, slot):
             log("follow p%d %s" % (slot["n"], speaker))
             slot["mode"] = "settle"
@@ -800,7 +805,6 @@ class Chat:
         if slot["mode"] == "settle":
             if time.time() < slot["deadline"]:
                 return
-            slot["prompt"] = slot["question"]
             slot["mode"] = "wait"
             slot["deadline"] = time.time() + FOLLOW_S
             slot["t0"] = time.time()
@@ -852,8 +856,7 @@ class Chat:
                 log("first p%d %.1fs" % (slot["n"], time.time() - slot["t0"]))
             slot["emitted"] += piece
             self._emit(slot, piece)
-            parts = [p for p in re.split(r"(?<=[.!?…])\s+", slot["emitted"]) if p]
-            if len(parts) >= 2:
+            if len(list(sentence_ends(slot["emitted"]))) >= 2:
                 self.refresh_state("")
                 self._close_job(slot, slot["emitted"])
                 return

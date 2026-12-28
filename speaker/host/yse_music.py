@@ -18,6 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import numpy as np
 import yse_route
 
 logging.getLogger("yandex_music").setLevel(logging.CRITICAL)
@@ -438,69 +439,13 @@ def choose_kind(body, rows):
 LIGHT = {
     "включи", "включите", "поставь", "поставьте", "запусти", "запустите",
     "играй", "играть", "пожалуйста", "давай", "послушаем", "послушать",
+    "сделай", "сделайте",
     "музыку", "музыка", "музыке", "джарвис", "колонка", "колонку",
     "для", "под", "в", "во", "на", "стиле", "жанре", "что-нибудь", "чтонибудь",
+    "что", "то", "нибудь", "что-то", "что-нибудь", "какой", "какая", "какое", "какие",
+    "какой-нибудь", "какая-нибудь", "какое-нибудь",
     "самую", "самое", "самый",
 }
-WORD_STATION = {
-    "рок": ("genre:allrock", "Рок"), "рока": ("genre:allrock", "Рок"),
-    "року": ("genre:allrock", "Рок"), "роке": ("genre:allrock", "Рок"),
-    "поп": ("genre:pop", "Поп"), "попа": ("genre:pop", "Поп"), "попу": ("genre:pop", "Поп"),
-    "попса": ("genre:pop", "Поп"), "попсу": ("genre:pop", "Поп"), "попсы": ("genre:pop", "Поп"),
-    "попсе": ("genre:pop", "Поп"), "попсовую": ("genre:pop", "Поп"), "попсовая": ("genre:pop", "Поп"),
-    "попсовый": ("genre:pop", "Поп"), "попсовое": ("genre:pop", "Поп"),
-    "рэп": ("genre:rap", "Рэп и хип-хоп"), "рэпа": ("genre:rap", "Рэп и хип-хоп"),
-    "реп": ("genre:rap", "Рэп и хип-хоп"), "репа": ("genre:rap", "Рэп и хип-хоп"),
-    "хип-хоп": ("genre:rap", "Рэп и хип-хоп"), "хипхоп": ("genre:rap", "Рэп и хип-хоп"),
-    "джаз": ("genre:jazz", "Джаз"), "джаза": ("genre:jazz", "Джаз"),
-    "классику": ("genre:classicalmusic", "Классическая музыка"),
-    "классика": ("genre:classicalmusic", "Классическая музыка"),
-    "классики": ("genre:classicalmusic", "Классическая музыка"),
-    "классическую": ("genre:classicalmusic", "Классическая музыка"),
-    "классическая": ("genre:classicalmusic", "Классическая музыка"),
-    "электронику": ("genre:electronics", "Электроника"),
-    "электроника": ("genre:electronics", "Электроника"),
-    "электронную": ("genre:electronics", "Электроника"),
-    "шансон": ("genre:shanson", "Шансон"), "шансона": ("genre:shanson", "Шансон"),
-    "металл": ("genre:metal", "Метал"), "металла": ("genre:metal", "Метал"),
-    "метал": ("genre:metal", "Метал"),
-    "диско": ("genre:disco", "Диско"),
-    "индастриал": ("genre:industrial", "Индастриал"),
-    "инди": ("genre:indie", "Инди"),
-    "блюз": ("genre:blues", "Блюз"), "блюза": ("genre:blues", "Блюз"),
-    "панк": ("genre:punk", "Панк"), "панка": ("genre:punk", "Панк"),
-    "техно": ("genre:techno", "Техно"),
-    "фонк": ("genre:phonkgenre", "Фонк"),
-    "эмбиент": ("genre:ambientgenre", "Эмбиент"),
-    "колыбельную": ("genre:lullaby", "Колыбельные"),
-    "колыбельная": ("genre:lullaby", "Колыбельные"),
-    "танцевальную": ("genre:dance", "Танцевальная музыка"),
-    "танцевальная": ("genre:dance", "Танцевальная музыка"),
-    "детскую": ("genre:forchildren", "Детская музыка"),
-    "детская": ("genre:forchildren", "Детская музыка"),
-    "детское": ("genre:forchildren", "Детская музыка"),
-    "радостное": ("mood:happy", "Радостное"), "радостную": ("mood:happy", "Радостное"),
-    "веселое": ("mood:happy", "Радостное"), "веселую": ("mood:happy", "Радостное"),
-    "грустное": ("mood:sad", "Грустное"), "грустную": ("mood:sad", "Грустное"),
-    "осеннее": ("mood:autumn", "Осеннее"), "осеннюю": ("mood:autumn", "Осеннее"),
-    "спокойное": ("mood:calm", "Спокойное"), "спокойную": ("mood:calm", "Спокойное"),
-    "энергичное": ("mood:energetic", "Энергичное"), "энергичную": ("mood:energetic", "Энергичное"),
-    "тренировку": ("activity:workout", "Тренировка"),
-    "тренировке": ("activity:workout", "Тренировка"),
-    "тренировка": ("activity:workout", "Тренировка"),
-    "вечеринку": ("activity:party", "Вечеринка"),
-    "вечеринки": ("activity:party", "Вечеринка"),
-    "вечеринка": ("activity:party", "Вечеринка"),
-}
-EPOCHS = (
-    ("50", "пятидесят", "epoch:fifties", "1950-е"),
-    ("60", "шестидесят", "epoch:sixties", "1960-е"),
-    ("70", "семидесят", "epoch:seventies", "1970-е"),
-    ("80", "восьмидесят", "epoch:eighties", "1980-е"),
-    ("90", "девяност", "epoch:nineties", "1990-е"),
-    ("2000", "двухтысяч", "epoch:zeroes", "2000-е"),
-)
-VAGUE = ("нормальн", "хорош", "обычн")
 
 
 def phrase_text(body):
@@ -519,26 +464,9 @@ def clean_title(title):
     return " ".join(text.split())
 
 
-STEM_STATION = (
-    ("весел", ("mood:happy", "Радостное")),
-    ("радост", ("mood:happy", "Радостное")),
-    ("грустн", ("mood:sad", "Грустное")),
-    ("спокойн", ("mood:calm", "Спокойное")),
-    ("энергич", ("mood:energetic", "Энергичное")),
-    ("осенн", ("mood:autumn", "Осеннее")),
-    ("трениров", ("activity:workout", "Тренировка")),
-    ("вечерин", ("activity:party", "Вечеринка")),
-)
-
-
 # Настроение, которое Яндекс ставит энергии волны, а не отдельной станцией.
-MOOD_ENERGY = {
-    "mood:happy": "fun",
-    "mood:energetic": "active",
-    "mood:calm": "calm",
-    "mood:sad": "sad",
-}
-ROTOR_BASES = ("genre", "activity", "epoch")
+MOOD_ENERGY = yse_route.MOOD_ENERGY
+ROTOR_BASES = yse_route.ROTOR_BASES
 
 
 def rotor_base(station):
@@ -561,70 +489,11 @@ def tune_rotor(client, station):
 
 
 def station_word(word):
-    if word in WORD_STATION:
-        return WORD_STATION[word]
-    head = word.split("-", 1)[0]
-    if head in WORD_STATION:
-        return WORD_STATION[head]
-    for stem, pair in STEM_STATION:
-        if word.startswith(stem):
-            return pair
-    return None
-
-
-def prefer_station(pairs):
-    rank = {"genre": 0, "activity": 1, "mood": 2, "epoch": 3, "personal": 4, "user": 5}
-    return sorted(pairs, key=lambda item: rank.get(item[0].split(":", 1)[0], 9))[0]
-
-
-def localize_station(words, station, title):
-    russian = any(word.startswith("русск") for word in words)
-    foreign = any(word.startswith("иностран") for word in words)
-    if russian and station == "genre:allrock":
-        return "genre:rusrock", "Русский рок"
-    if russian and station == "genre:pop":
-        return "genre:ruspop", "Русская поп-музыка"
-    if russian and station == "genre:rap":
-        return "genre:rusrap", "Русский рэп"
-    if foreign and station == "genre:allrock":
-        return "genre:rock", "Иностранный рок"
-    return station, title
+    return yse_route.station_word(word)
 
 
 def station_choice(words):
-    """Жанр, настроение, занятие или эпоха, если в фразе нет имени."""
-    markers = [word for word in words if word.startswith("русск") or word.startswith("иностран")]
-    rest = [word for word in words if word not in markers]
-    if any(word.startswith("вечн") for word in rest) and any(word.startswith("хит") for word in rest):
-        return "epoch:the-greatest-hits", "Вечные хиты"
-    if rest and all(word.startswith("популяр") for word in rest):
-        return "chart", "Чарт"
-    if rest and all(any(word.startswith(stem) for stem in VAGUE) for word in rest):
-        return "wave", "Моя волна"
-    if len(rest) == 1 and (rest[0].startswith("новеньк") or rest[0].startswith("незнаком")):
-        return "personal:never-heard", "Незнакомое"
-    plain = " ".join(rest)
-    for num, stem, station, title in EPOCHS:
-        forms = (num, num + "-х", num + "х", num + "-е", num + "е")
-        if plain in forms or any(word.startswith(stem) for word in rest):
-            if not any(word not in forms and not word.startswith(stem) for word in rest):
-                return station, title
-    mapped = []
-    for word in rest:
-        found = station_word(word)
-        if not found:
-            return "", ""
-        mapped.append(found)
-    if not mapped:
-        return "", ""
-    bases = [item for item in mapped if item[0].split(":", 1)[0] in ROTOR_BASES]
-    moods = [item for item in mapped if item[0] in MOOD_ENERGY]
-    if len(bases) == 1 and len(moods) == 1 and len(mapped) == 2:
-        station, title = bases[0]
-        station, title = localize_station(markers + rest, station, title)
-        return "%s@%s" % (station, MOOD_ENERGY[moods[0][0]]), "%s, %s" % (title, moods[0][1].lower())
-    station, title = prefer_station(mapped)
-    return localize_station(markers + rest, station, title)
+    return yse_route.station_choice(words)
 
 
 def playlist_choice(text, words, rows):
@@ -643,6 +512,33 @@ def playlist_choice(text, words, rows):
         if row.get("day") and wanted in ("дня", "день", "плейлист дня"):
             return row["kind"]
     return ""
+
+
+def holiday_theme(text):
+    """Рождество и Новый год — тема подборки, не имя похожего исполнителя."""
+    raw = folded(text)
+    if re.search(r"рождеств|christmas|\bsanta\b|санта|клаус", raw):
+        return "christmas"
+    if re.search(r"новогод|новый год|new year", raw):
+        return "newyear"
+    return ""
+
+
+def holiday_query(text, theme):
+    songs = "песн" in folded(text)
+    if theme == "christmas":
+        return "рождественские песни" if songs else "рождественская музыка"
+    return "новогодние песни" if songs else "новогодняя музыка"
+
+
+HOLIDAY_TITLE = {
+    "christmas": ("рождеств", "christmas", "santa", "санта", "клаус"),
+    "newyear": ("новогод", "новый год", "new year"),
+}
+HOLIDAY_FALLBACK = {
+    "christmas": ("новогод", "новый год", "праздн"),
+    "newyear": ("рождеств", "christmas", "праздн"),
+}
 
 
 def classify_phrase(body, rows):
@@ -675,6 +571,9 @@ def classify_phrase(body, rows):
     kind = playlist_choice(text, words, rows)
     if kind:
         return "playlist", kind, ""
+    theme = holiday_theme(text)
+    if theme:
+        return "search", holiday_query(text, theme), ""
     if not words:
         return "wave", WAVE, "Моя волна"
     station, title = station_choice(words)
@@ -1213,6 +1112,84 @@ def band_levels(pcm):
     return bytes(out)
 
 
+class LinuxMix:
+    """Один на комнату, а не на трек. SIL снимает только предварительное приглушение."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.owner = ""
+        self.until = 0.0
+        self.hint = 0.0
+
+    def command(self, action, sid=""):
+        with self.lock:
+            now = time.monotonic()
+            if now >= self.until:
+                self.owner = ""
+            if action == "begin":
+                self.owner, self.until, self.hint = sid, now + 15, 0.0
+            elif action in ("keep", "follow", "end"):
+                if not sid or self.owner != sid:
+                    return False
+                if action == "keep":
+                    self.until = now + 15
+                else:
+                    # ear64 открывает новый TCP-сеанс после записи follow.go.
+                    # Не поднимать фон между ними; если ухо не откроется — отпустить.
+                    self.owner = ""
+                    self.until = now + 2 if action == "follow" else 0.0
+            elif action == "wake":
+                if not self.owner:
+                    self.until = now + 3
+                    self.hint = 0.0
+            elif action in ("down", "up", "hold"):
+                if now >= self.until:
+                    self.hint = 0.0 if action == "up" else now + 5
+            else:
+                return False
+            return True
+
+    def active(self):
+        with self.lock:
+            return time.monotonic() < max(self.until, self.hint)
+
+
+linux_mix = LinuxMix()
+
+
+class MusicOutput:
+    """Подача стерео S16LE на Linux в темпе динамика, а не на всю очередь SSH."""
+    BLOCK = 960 * 4  # 20 мс, 48 кГц
+
+    def __init__(self):
+        self.next_write = None
+        self.gain = 0.08 if linux_mix.active() else 1.0
+
+    def scale(self, data):
+        target = 0.08 if linux_mix.active() else 1.0
+        if self.gain == target == 1.0:
+            return data
+        samples = np.frombuffer(data, dtype="<i2").reshape(-1, 2)
+        # Быстро вниз (20 мс), мягче вверх (180 мс), одинаково для обоих каналов.
+        step = 0.92 * len(samples) / (960 if target < self.gain else 8640)
+        end = min(target, self.gain + step) if target > self.gain else max(target, self.gain - step)
+        gain = np.linspace(self.gain, end, len(samples), endpoint=False)[:, None] if end != self.gain else end
+        self.gain = end
+        return np.rint(samples * gain).astype("<i2").tobytes()
+
+    def write(self, pipe, data):
+        for offset in range(0, len(data), self.BLOCK):
+            block = data[offset:offset + self.BLOCK]
+            now = time.monotonic()
+            if self.next_write is None or now - self.next_write > 0.15:
+                # Старт/возобновление после паузы: заполнить короткий буфер aplay.
+                self.next_write = now - 0.10
+            if self.next_write > now:
+                time.sleep(self.next_write - now)
+            pipe.write(self.scale(block))
+            pipe.flush()
+            self.next_write += len(block) / 192000
+
+
 class Stream:
     def __init__(self, url, offset=0.0):
         env = os.environ.copy()
@@ -1276,14 +1253,18 @@ class Stream:
         self._err_text = b""
         drainer = threading.Thread(target=self._drain, daemon=True)
         drainer.start()
+        output = None if os.environ.get("YSE_PLAY") == "http" else MusicOutput()
         try:
             while True:
                 chunk = self.ff.stdout.read(4800 * 4)
                 if not chunk:
                     break
                 try:
-                    self.play.stdin.write(chunk)
-                    self.play.stdin.flush()
+                    if output is not None:
+                        output.write(self.play.stdin, chunk)
+                    else:
+                        self.play.stdin.write(chunk)
+                        self.play.stdin.flush()
                 except (BrokenPipeError, OSError):
                     break
                 self.bytes_out += len(chunk)
@@ -1298,7 +1279,7 @@ class Stream:
                         pass
         finally:
             try:
-                if not self.cut:
+                if not self.cut and output is None:
                     quiet = b"\0" * (48000 * 4)
                     for _ in range(3):
                         self.play.stdin.write(quiet)
@@ -1834,6 +1815,49 @@ def track_covers(track, words):
     return blob, all(word in blob for word in words)
 
 
+def pick_holiday_playlist(client, theme, query):
+    found = client.search(query, type_="playlist")
+    ranked = []
+    for item in list(getattr(getattr(found, "playlists", None), "results", None) or [])[:12]:
+        title = folded(getattr(item, "title", "") or "")
+        if not title:
+            continue
+        if any(stem in title for stem in HOLIDAY_TITLE[theme]):
+            ranked.append((0, item))
+        elif any(stem in title for stem in HOLIDAY_FALLBACK[theme]):
+            ranked.append((1, item))
+    ranked.sort(key=lambda row: row[0])
+    return ranked[0][1] if ranked else None
+
+
+def open_holiday(person_id, client, query):
+    theme = holiday_theme(query)
+    playlist = pick_holiday_playlist(client, theme, query)
+    if playlist is None:
+        return False, "", "не нашёл"
+    title = str(getattr(playlist, "title", "") or query)
+    tracks = tracks_of(playlist)
+    if not tracks:
+        return False, "", "не нашёл"
+    log("holiday %s %s" % (theme, title[:40]))
+    ok, shown = begin_tracks(person_id, tracks, title, "plist", follow="similar")
+    return ok, shown, "" if ok else "не нашёл"
+
+
+def best_named_track(client, name):
+    """Если те же слова — название песни, не брать одноимённого исполнителя."""
+    found = client.search(name)
+    best = getattr(found, "best", None) if found is not None else None
+    kind = str(getattr(best, "type", "") or "")
+    result = getattr(best, "result", None) if best is not None else None
+    words = query_words(name)
+    if kind == "track" and result is not None and getattr(result, "id", None) and words:
+        _blob, ok = track_covers(result, words)
+        if ok:
+            return result
+    return None
+
+
 def open_search(person_id, query):
     client = client_for(person_id)
     if client is None:
@@ -1845,6 +1869,8 @@ def open_search(person_id, query):
             if names and getattr(track, "id", None) and track_covers(track, names)[1]:
                 return play_named_track(person_id, track, query)
         return False, "", "не нашёл"
+    if holiday_theme(query):
+        return open_holiday(person_id, client, query)
     artist = match_artist(client, query)
     extra = title_words(query, getattr(artist, "name", "") or "") if artist is not None else []
     if artist is not None and not extra:
@@ -1909,6 +1935,9 @@ def exact_artist(person_id, body):
     client = client_for(person_id)
     if client is None:
         return False, "", "плейлист не найден"
+    song = best_named_track(client, name)
+    if song is not None:
+        return play_named_track(person_id, song, name)
     result = client.search(name, type_="artist")
     artists = getattr(getattr(result, "artists", None), "results", None) or []
     hits = [a for a in artists if clean_title(getattr(a, "name", "")) == clean_title(name)]
@@ -1917,7 +1946,7 @@ def exact_artist(person_id, body):
     return play_artist(person_id, client, hits[0], name)
 
 
-def typed_search(person_id, mode, query):
+def typed_search(person_id, mode, query, choices=None):
     """Явное «песню/альбом/группу» не заменяем лучшим совпадением другого типа."""
     client = client_for(person_id)
     if client is None:
@@ -1937,6 +1966,7 @@ def typed_search(person_id, mode, query):
     result = client.search(query, type_=mode)
     items = getattr(getattr(result, mode + "s", None), "results", None) or []
     words = clean_title(query).split()
+    candidates = []
     for item in items[:10]:
         if not getattr(item, "id", None):
             continue
@@ -1946,10 +1976,20 @@ def typed_search(person_id, mode, query):
             if mode == "album":
                 return open_album(person_id, client, item)
             return play_named_track(person_id, item, query)
+        if mode == "track" and choices is not None and title and artist:
+            # Не включать наугад первый результат. Варианты только от названного исполнителя.
+            name = clean_title(artist).split()
+            if name and all(word in words for word in name) and set(words) - set(name):
+                candidate = {"artist": artist, "title": title}
+                if candidate not in candidates and len(title) <= 70 and len(artist) <= 70:
+                    candidates.append(candidate)
+    if candidates:
+        choices.extend(candidates[:2])
+        return False, "", "track_choice"
     return False, "", "не нашёл"
 
 
-def open_phrase(person_id, body):
+def open_phrase(person_id, body, choices=None):
     if yse_route.intent(body) in ("deny", "question") or yse_route.OFF.match(yse_route.command_verb(body)):
         return False, "", "уточните"
     # Для прямых объектов лента и перечень плейлистов не нужны.
@@ -1962,7 +2002,7 @@ def open_phrase(person_id, body):
     if mode == "missing":
         return False, "", "playlist_missing"
     if mode in ("track", "album", "artist", "public_playlist"):
-        return typed_search(person_id, mode, value)
+        return typed_search(person_id, mode, value, choices)
     if mode == "wave":
         ok, shown = begin_rotor(person_id, value or WAVE, title or "Моя волна")
         return ok, shown, "" if ok else "не нашёл"
@@ -2229,7 +2269,7 @@ def now_state():
             "kind": player["kind"] or "",
             "lyrics": player["lyrics"] or "",
             "lyrics_none": bool(player.get("lyrics_none")),
-            "ducked": bool(player.get("ducked")),
+            "ducked": bool(player.get("ducked")) or (state == "play" and linux_mix.active()),
         }
 
 
@@ -2487,6 +2527,7 @@ class Handler(BaseHTTPRequestHandler):
                 log("player port=%s request=%s source=%s" % (PORT, path, self.client_address[0]))
             if path in ("/v1/playlist", "/v1/artist", "/v1/voice", "/v1/voice-artist"):
                 profile = "active"
+                choices = []
                 try:
                     if path in ("/v1/voice", "/v1/voice-artist"):
                         person_id, body, profile = voice_target(body, voice)
@@ -2496,13 +2537,18 @@ class Handler(BaseHTTPRequestHandler):
                         error = profile if profile in ("profile_missing", "voice_required") else "плейлист не найден"
                         send(self, 404, {"error": error})
                         return
-                    opener = exact_artist if path in ("/v1/artist", "/v1/voice-artist") else open_phrase
-                    ok, title, error = opener(person_id, body)
+                    if path in ("/v1/artist", "/v1/voice-artist"):
+                        ok, title, error = exact_artist(person_id, body)
+                    else:
+                        ok, title, error = open_phrase(person_id, body, choices if path == "/v1/voice" else None)
                 except Exception as exc:
                     log("play %s" % type(exc).__name__)
                     ok, title, error = False, "", "service"
                 if not ok:
-                    send(self, 404, {"error": error or "не нашёл", "profile": profile})
+                    payload = {"error": error or "не нашёл", "profile": profile}
+                    if choices:
+                        payload["choices"] = choices
+                    send(self, 404, payload)
                     return
                 send(self, 200, {"ok": True, "title": title, "error": "", "profile": profile})
                 return
@@ -2522,6 +2568,17 @@ class Handler(BaseHTTPRequestHandler):
                 send(self, 200 if ok else 500, {"ok": ok, "title": title, "error": "" if ok else "в списке пусто"})
                 return
             if path == "/v1/duck":
+                if os.environ.get("YSE_PLAY") != "http":
+                    action, _, sid = body.partition(":")
+                    local = self.client_address[0] == "127.0.0.1"
+                    if not (body in ("down", "up", "hold") or (local and (
+                            body == "wake" or (action in ("begin", "keep", "follow", "end")
+                                              and re.fullmatch("[0-9a-f]{16}", sid))))):
+                        send(self, 400, {"error": "duck"})
+                        return
+                    ok = linux_mix.command(action, sid)
+                    send(self, 200, {"ok": ok, "playing": now_state()["state"] == "play"})
+                    return
                 if body == "down":
                     send(self, 200, {"ok": duck_down()})
                     return

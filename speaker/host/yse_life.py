@@ -205,7 +205,7 @@ def health():
     device["warnings"] = warnings
     return {
         "name": row["name"], "area": row["area"], "id": row["id"], "base": row["base"],
-        "device": device, "busy": bool(talk().turn["busy"]),
+        "device": device, "busy": bool(talk().turn["busy"] or intercom.current()),
         "heard": _PULSE["heard"], "heard_at": _PULSE["heard_at"],
         "answer": _PULSE["answer"], "answer_at": _PULSE["answer_at"],
     }
@@ -765,6 +765,181 @@ def _upsample(mono):
         sample = mono[i:i + 2]
         out += (sample + sample) * 3
     return bytes(out)
+
+
+class Intercom:
+    """Один звонок на колонку. В эфир идёт только очередная фраза после сигнала."""
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.session = None
+        self.timer = None
+
+    def current(self):
+        with self.lock:
+            return self.session
+
+    def move(self, old, phase, peer=None, sid=None):
+        # Новый объект на каждый переход: опоздавший таймер/ответ не закрывает следующий ход.
+        with self.lock:
+            if self.session is not old:
+                return None
+            if self.timer:
+                self.timer.cancel()
+            if not phase:
+                self.session = None
+                return True
+            self.session = state = (phase, peer if old is None else old[1], sid if old is None else old[2])
+            self.timer = threading.Timer(35, self.expire, (state,))
+            self.timer.daemon = True
+            self.timer.start()
+            return state
+
+    def send(self, state, event, pcm=b""):
+        _, peer, sid = state
+        req = urllib.request.Request("http://127.0.0.1:%d/v1/intercom" % peer, data=pcm,
+                                     headers={"X-Call": sid, "X-Event": event, "X-Port": str(talk().PORT),
+                                              "Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(req, timeout=4) as response:
+                return json.load(response).get("ok") is True
+        except (OSError, ValueError, urllib.error.URLError):
+            return False
+
+    def end(self, state, notify=True):
+        if not state or not self.move(state, ""):
+            return False
+        if notify:
+            self.send(state, "end")
+        return True
+
+    def expire(self, state):
+        if self.end(state) and state[0] == "outgoing":
+            talk().message_say("На звонок не ответили.", "")
+
+    def command(self, phrase, role, direct):
+        t = talk()
+        text = t.yse_route.norm(phrase)
+        state = self.current()
+        if direct and state and (t.is_stop(text) or text in ("отклони звонок", "заверши звонок", "сбрось звонок")):
+            self.end(state)
+            return "Звонок завершён."
+        if text in ("прими звонок", "ответь на звонок", "принять звонок"):
+            if not direct or not state or state[0] != "incoming":
+                return "Для ответа позовите колонку во время входящего звонка."
+            wait = self.move(state, "wait")
+            if not wait or not self.send(wait, "accept"):
+                self.end(wait)
+                return "Соединение прервалось."
+            return "На связи. Отвечайте после сигнала. Для завершения скажите отбой."
+        if role != "call":
+            return None
+        if not direct:
+            return "Для звонка позовите колонку и назовите комнату."
+        words = [w for w in t.yse_route.request_words(text)[1:] if w not in t.MESSAGE_FILL + ("с", "пожалуйста")]
+        hits = [p for p in t.peers() if words and any(
+            len(parts) == len(words) and all(t.yse_route.same(a, b) for a, b in zip(parts, words))
+            for parts in (t.yse_route.tokens(p["area"]), t.yse_route.tokens(p["name"])))]
+        if len(hits) != 1:
+            return "Назовите одну комнату с другой колонкой."
+        peer = hits[0]
+        if _monitoring() or t.FOLLOW_SECONDS <= 0 or not t.STT_URL["gigaam"].startswith("http://127.0.0.1:"):
+            return "Сейчас звонок недоступен."
+        out = self.move(None, "outgoing", peer["port"], uuid.uuid4().hex)
+        if not out:
+            return "Звонок уже идёт."
+        if not self.send(out, "invite"):
+            self.end(out)
+            return "Колонка занята или недоступна."
+        return "Вызываю: %s." % peer["name"]
+
+    def receive(self, event, port, sid, pcm):
+        t = talk()
+        state = self.current()
+        if event == "invite":
+            peer = next((p for p in t.peers() if p["port"] == port), None)
+            if (not peer or state or _monitoring() or t.FOLLOW_SECONDS <= 0 or t.turn["busy"]
+                    or not t.STT_URL["gigaam"].startswith("http://127.0.0.1:")
+                    or not re.fullmatch(r"[a-f0-9]{32}", sid)):
+                return False
+            next_state = self.move(None, "ring", port, sid)
+            prompt = "Звонит %s. Позовите колонку и скажите: прими звонок или отклони звонок." % peer["name"]
+        elif not state or state[1:] != (port, sid):
+            return False
+        elif event == "end":
+            if self.end(state, notify=False) and state[0] == "outgoing":
+                threading.Thread(target=t.message_say, args=("На звонок не ответили.", ""), daemon=True).start()
+            return True
+        elif event == "accept" and state[0] == "outgoing":
+            next_state = self.move(state, "play")
+            prompt = "На связи. Говорите по очереди после сигнала. Для завершения скажите отбой."
+        elif event == "voice" and state[0] == "wait" and pcm:
+            next_state = self.move(state, "play")
+            prompt = ""
+        else:
+            return False
+        if not next_state:
+            return False
+        threading.Thread(target=self.announce, args=(next_state, prompt, pcm), daemon=True).start()
+        return True
+
+    def announce(self, state, prompt, pcm):
+        t = talk()
+        try:
+            with t.talk_lock:
+                if self.current() is not state:
+                    return
+                with t.turn_lock:
+                    t.turn.update(busy=True, cut=False)
+                try:
+                    ok = (t.speak(prompt, t.person_token() or t.DEMO_TOKEN) if prompt
+                          else t.play_raw([_upsample(pcm)], 2) == 0)
+                    if ok and state[0] == "ring":
+                        self.move(state, "incoming")
+                        return
+                    if ok and self.current() is state and t.play_raw([t.message_chime()], 2) == 0:
+                        state = self.move(state, "ready")
+                        if state and t.open_follow():
+                            return
+                finally:
+                    with t.turn_lock:
+                        t.turn["busy"] = False
+        except Exception as exc:
+            t.log("call playback %s" % type(exc).__name__)
+        self.end(state)
+
+    def listen(self, sock, head, follow):
+        """До общего ASR: звук звонка не пишем в клипы и не отправляем в облако."""
+        state = self.current()
+        if not state or state[0] in ("ring", "incoming", "outgoing"):
+            return False
+        t = talk()
+        if not follow or state[0] != "ready":
+            t.finish_listen(sock)
+            if not follow:
+                self.end(state)
+            return True
+        capture = self.move(state, "capture")
+        if not capture:
+            t.finish_listen(sock)
+            return True
+        try:
+            spoke, pcm = t.listen_local(sock, head)
+            t.finish_listen(sock)
+            if spoke and not t.phrase_cancelled() and self.current() is capture:
+                pcm = t.normalize_pcm(pcm)
+                words = t.yse_route.norm(t.stt_http("gigaam", pcm))
+                if words and not t.is_stop(words) and words not in ("заверши звонок", "от бой"):
+                    wait = self.move(capture, "wait")
+                    if wait and not self.send(wait, "voice", pcm):
+                        self.end(wait)
+                    return True
+        except Exception as exc:
+            t.log("call capture %s" % type(exc).__name__)
+        self.end(capture)
+        return True
+
+
+intercom = Intercom()
 
 
 def _mark(on):

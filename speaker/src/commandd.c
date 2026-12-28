@@ -1,6 +1,6 @@
 /* Штатный распознаватель коротких команд Алисы.
-   Модель /system/vendor/quasar/spotter_models/command, один канал 16 кГц
-   с выхода шумодава. Слово «джарвис» для этих фраз не нужно.
+   Модель /system/vendor/quasar/spotter_models/command, 16 кГц: очищенный и
+   сырой каналы. Слово «джарвис» для этих фраз не нужно.
    Если в settings/wake.txt «алиса» или «яндекс», рядом крутится штатная модель слова
    activation/<alisa|yandex>: срабатывание уходит UDP на base сервера («YSEWAKE <мс>»),
    а раз в 3 с — «YSEMODE <слово>», чтобы сервер не слушал своё «джарвис». */
@@ -336,6 +336,10 @@ static event_fn next_event;
 static text_fn phrase;
 static msg_fn message;
 static char spotter_name[64] = "Yandex yandexmidi";
+#define ALISA_DUAL "/data/opt/yandex-station/spotter/alisa-dual"
+static Spotter *dual_alisa;
+static Spotter *mono_alisa;
+static int check_alisa;
 
 /* В прошивке Станции 2 файл activation/alisa — модель Мини со словом «джарвис»,
    она не создаётся (в конфиге 1 канал, вызов даёт 0). Рабочая модель — quasar-alisa
@@ -468,8 +472,7 @@ static void wake_check(void) {
         if (word[0]) {
             if (!cache[slot]) {
                 char cmd[512];
-                /* Штатной модели нужен второй канал «сырой микрофон» для частотного фильтра;
-                   у нас один очищенный канал, поэтому копия с выключенным фильтром.
+                /* Одноканальная модель остаётся резервной для Midi и основной на Мини.
                    «джарвис» локально — свой каталог, его не копируют из прошивки. */
                 if (strcmp(word, "jarvis") == 0) {
                     snprintf(model, sizeof model, "/data/opt/yandex-station/spotter/jarvis");
@@ -489,7 +492,10 @@ static void wake_check(void) {
                     cache[slot] = make_spotter(model, spotter_device(model), 1);
                 }
             }
-            wake.spot = cache[slot];
+            if (slot == 0) {
+                mono_alisa = cache[slot];
+            }
+            wake.spot = slot == 0 && dual_alisa ? dual_alisa : cache[slot];
         }
         fprintf(stderr, "wake %s %s\n", word[0] ? word : "server", wake.spot ? "on" : "off");
         wake.told = 0;
@@ -502,6 +508,38 @@ static void wake_check(void) {
     }
 }
 
+static void wake_fallback(void) {
+    if (wake.spot == dual_alisa && dual_alisa) {
+        dual_alisa = NULL;
+        wake.spot = mono_alisa;
+        fprintf(stderr, "wake alisa fallback mono %s\n", wake.spot ? "on" : "off");
+    } else {
+        wake.spot = NULL;
+    }
+}
+
+/* Midi возвращает байты одного канала (960 для 480 пар int16).
+   Повторная отправка второй половины буфера искажает темп слова. */
+static int stereo_bytes(int reported, int sent) {
+    return reported == sent / 2 ? sent : reported;
+}
+
+/* Не менять уровни локальных команд и опорного микрофона. */
+static void alisa_level(int16_t *stereo, const int16_t *clean, uint32_t frames) {
+    static int envelope;
+    envelope = envelope * 94 / 100;
+    for (uint32_t i = 0; i < frames; i++) {
+        int level = abs((int)clean[i]);
+        if (level > envelope) {
+            envelope = level;
+        }
+    }
+    int gain = envelope <= 1500 ? 16 : 24000 / envelope;
+    for (uint32_t i = 0; i < frames; i++) {
+        stereo[2 * i] = (int16_t)(clean[i] * (gain > 0 ? gain : 1));
+    }
+}
+
 static void wake_feed(const int16_t *chunk, int bytes) {
     Error *err = NULL;
     int off = 0;
@@ -511,12 +549,15 @@ static void wake_feed(const int16_t *chunk, int bytes) {
         int ate;
         err = NULL;
         ate = submit(wake.spot, (const char *)chunk + off, bytes - off, &err);
-        if (err) {
-            fprintf(stderr, "wake submit: %s\n", message ? message(err) : "?");
-            wake.spot = NULL;
+        if (wake.spot == dual_alisa) {
+            ate = stereo_bytes(ate, bytes - off);
+        }
+        if (err || ate < 0 || ate > bytes - off || (wake.spot == dual_alisa && ate % 4)) {
+            fprintf(stderr, "wake submit: %s\n", err && message ? message(err) : "bad size");
+            wake_fallback();
             return;
         }
-        if (ate <= 0) {
+        if (!ate) {
             break;
         }
         off += ate;
@@ -525,7 +566,11 @@ static void wake_feed(const int16_t *chunk, int bytes) {
         int event;
         err = NULL;
         event = next_event(wake.spot, &err);
-        if (err || event == 0) {
+        if (err) {
+            wake_fallback();
+            return;
+        }
+        if (event == 0) {
             return;
         }
         if (event != 2) {
@@ -536,13 +581,18 @@ static void wake_feed(const int16_t *chunk, int bytes) {
             long long ms = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
             char text[64];
             const char *said = phrase(wake.spot, &err);
+            if (check_alisa) {
+                printf("event %s\n", said ? said : "?");
+                continue;
+            }
             if (ms - last_ms < 1500) {
                 continue;
             }
             last_ms = ms;
             snprintf(text, sizeof text, "YSEWAKE %lld %s", ms, wake.word);
             wake_send(text);
-            fprintf(stderr, "wake hit %s\n", said ? said : "?");
+            fprintf(stderr, "wake hit %s at=%lld channels=%d\n", said ? said : "?", ms,
+                    wake.spot == dual_alisa ? 2 : 1);
         }
     }
 }
@@ -573,7 +623,7 @@ static struct CleanRing *open_ring(const char *path) {
     return ring;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     void *lib;
     Error *err = NULL;
     Spotter *spotter;
@@ -615,6 +665,27 @@ int main(void) {
             fclose(name_file);
         }
     }
+    if (argc == 2 && strcmp(argv[1], "--check-alisa") == 0) {
+        /* stdin — пары clean/raw s16le 16 кГц. Без микрофона, команд или UDP. */
+        int16_t stereo[CHUNK * 2], clean[CHUNK];
+        size_t count;
+        check_alisa = 1;
+        wake.spot = dual_alisa = make_spotter(ALISA_DUAL, spotter_device(ALISA_DUAL), 2);
+        if (!wake.spot) {
+            return 1;
+        }
+        while ((count = fread(stereo, sizeof(int16_t) * 2, CHUNK, stdin)) > 0) {
+            for (size_t i = 0; i < count; i++) {
+                clean[i] = stereo[2 * i];
+            }
+            alisa_level(stereo, clean, (uint32_t)count);
+            wake_feed(stereo, (int)count * 4);
+            if (!wake.spot) {
+                return 1;
+            }
+        }
+        return ferror(stdin) ? 1 : 0;
+    }
     spotter = make_spotter("/system/vendor/quasar/spotter_models/command", spotter_name, 2);
     if (!spotter) {
         return 1;
@@ -636,6 +707,10 @@ int main(void) {
     if (mic) {
         mic_pos = mic->write_pos;
         fprintf(stderr, "command raw mic\n");
+        if (access(ALISA_DUAL "/flags.txt", R_OK) == 0) {
+            dual_alisa = make_spotter(ALISA_DUAL, spotter_device(ALISA_DUAL), 2);
+            fprintf(stderr, "wake dual alisa %s\n", dual_alisa ? "ready" : "unavailable");
+        }
     } else {
         fprintf(stderr, "command raw copy\n");
     }
@@ -695,6 +770,9 @@ int main(void) {
             fprintf(stderr, "submit: %s\n", message ? message(err) : "?");
             break;
         }
+        if (dual_alisa) {
+            ate = stereo_bytes(ate, (int)sizeof stereo);
+        }
         if (ate <= 0 || ate > (int)sizeof stereo) {
             ate = (int)sizeof stereo;
         }
@@ -708,7 +786,12 @@ int main(void) {
         }
         wake_check();
         if (wake.spot) {
-            wake_feed(clean, (int)(frames * 2u));
+            if (wake.spot == dual_alisa) {
+                alisa_level(stereo, clean, frames);
+                wake_feed(stereo, (int)(frames * 4u));
+            } else {
+                wake_feed(clean, (int)(frames * 2u));
+            }
         }
         for (;;) {
             int event;
