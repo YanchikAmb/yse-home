@@ -562,6 +562,12 @@ def request_words(text):
     return words
 
 
+def music_purpose(text):
+    """«музыка для сна» — просьба к плееру, даже без глагола «включи»."""
+    words = request_words(norm(text))
+    return len(words) >= 3 and words[0].startswith("музык") and words[1] in ("для", "под")
+
+
 def intent(text):
     """Общая граница между вопросом, запретом и разрешением на действие."""
     raw = norm(text)
@@ -585,7 +591,7 @@ def intent(text):
         return "call"
     if words[0] in {"передай", "передайте", "сообщи", "сообщите", "сообщение", "объяви", "объявите"}:
         return "message"
-    if music_request(raw)[0]:
+    if music_request(raw)[0] or music_purpose(raw):
         return "media"
     if words[0] in _PLAY or raw in {"музыка", "музыку", "моя волна", "мою волну", "мою музыку", "давай музыку"}:
         if any(player_word(w) for w in words) or ambient(raw) or words[0] in {"играй", "сыграй"}:
@@ -996,12 +1002,7 @@ def _home_bind(text, device_words, areas_named, entities):
         return {"op": "say", "speech": "Устройство сейчас недоступно.", "reason": "unavailable"}
     verb = command_verb(text)
     on = not bool(OFF.match(verb))
-    if device_words in (["свет"], ["освещение"]) and all(item["domain"] == "light" for item in chosen):
-        names = "Свет включён." if on else "Свет выключен."
-    elif len(chosen) == 1:
-        names = chosen[0].get("name") or chosen[0]["id"]
-    else:
-        names = "Готово."
+    names = home_speech(chosen, on, verb)
     if verb.startswith(("открой", "закрой")) and any(item["domain"] not in ("lock", "valve", "cover") for item in chosen):
         return {"op": "say", "speech": "Это устройство нельзя открыть или закрыть.", "reason": "wrong_action"}
     if any(item["domain"] == "lock" for item in chosen) and not verb.startswith(("открой", "закрой")):
@@ -1009,6 +1010,21 @@ def _home_bind(text, device_words, areas_named, entities):
     if any(not action_service(item, on) for item in chosen):
         return {"op": "say", "speech": "Устройство не поддерживает эту команду.", "reason": "unsupported_service"}
     return {"op": "home", "entities": chosen, "on": on, "speech": names}
+
+
+def home_speech(chosen, on, verb):
+    """Одно подтверждение действия. Имя объекта из каталога в ответ не читаем."""
+    domains = {item.get("domain") for item in chosen}
+    if domains == {"light"}:
+        return "Свет включён." if on else "Свет выключен."
+    if domains == {"cover"}:
+        if (verb or "").startswith(("открой", "откры")):
+            return "Шторы открыты."
+        if (verb or "").startswith(("закрой", "закры")):
+            return "Шторы закрыты."
+    if on:
+        return "Включено."
+    return "Выключено."
 
 
 def level_plan(text, entities, areas, speaker_area):
@@ -1523,23 +1539,24 @@ def assist_intents(action, catalog):
     field = action.get("field")
     value = action.get("value")
     rows = []
+    index = {}
     for item in entities:
         if field == "brightness_pct":
             services = item.get("services") or {}
             if services and "brightness_pct" not in services:
-                rows.append({"intent": "HassTurnOn", "slots": _entity_slots(item), "entities": [item]})
+                intent_type, slots = "HassTurnOn", _entity_slots(item)
             else:
-                rows.append({"intent": "HassLightSet",
-                             "slots": _entity_slots(item, {"brightness": int(value)}),
-                             "entities": [item]})
+                intent_type, slots = "HassLightSet", _entity_slots(item, {"brightness": int(value)})
+        elif field == "position":
+            intent_type, slots = "HassSetPosition", _entity_slots(item, {"position": int(value)})
+        else:
+            intent_type, slots = _turn_intent(item, action.get("on")), _entity_slots(item)
+        key = (intent_type, tuple(sorted((name, repr(slot.get("value"))) for name, slot in slots.items())))
+        if key in index:
+            rows[index[key]]["entities"].append(item)
             continue
-        if field == "position":
-            rows.append({"intent": "HassSetPosition",
-                         "slots": _entity_slots(item, {"position": int(value)}),
-                         "entities": [item]})
-            continue
-        rows.append({"intent": _turn_intent(item, action.get("on")),
-                     "slots": _entity_slots(item), "entities": [item]})
+        index[key] = len(rows)
+        rows.append({"intent": intent_type, "slots": slots, "entities": [item]})
     return rows
 
 

@@ -2967,16 +2967,14 @@ def run_plan(phrase, person, started):
             if delay > yse_route.DELAY_LIMIT:
                 speeches.append("Не получилось отложить команду.")
                 continue
+            done = False
             for row in yse_route.assist_intents(action, entities):
                 matched, said = ha_intent(row["intent"], row["slots"], delay)
                 if matched is None:
                     unavailable = True
                     break
                 if matched:
-                    if delay:
-                        speeches.append(said or ("Команда будет выполнена через %s." % timer_said(delay)))
-                    else:
-                        speeches.append(said or action.get("speech") or "Готово.")
+                    done = True
                     continue
                 missed.extend(row.get("entities") or [])
             if unavailable:
@@ -2988,15 +2986,21 @@ def run_plan(phrase, person, started):
                 for item in missed:
                     field = action.get("field")
                     if field and field in item.get("services", {}):
-                        done = ha_service(item["domain"], item["services"][field], item["id"], field, action["value"])
+                        served = ha_service(item["domain"], item["services"][field], item["id"], field, action["value"])
                     else:
-                        done = ha_service(item["domain"], yse_route.action_service(item, action["on"]), item["id"])
-                    if not done:
+                        served = ha_service(item["domain"], yse_route.action_service(item, action["on"]), item["id"])
+                    if not served:
                         failed.append(item.get("name") or item["id"])
+                    else:
+                        done = True
                 if failed:
                     speeches.append("Не ответили: %s." % ", ".join(failed))
-                elif not any(speeches):
-                    speeches.append(action.get("speech") or "")
+                elif done:
+                    speeches.append(("Команда будет выполнена через %s." % timer_said(delay)) if delay
+                                    else (action.get("speech") or "Готово."))
+            elif done:
+                speeches.append(("Команда будет выполнена через %s." % timer_said(delay)) if delay
+                                else (action.get("speech") or "Готово."))
         elif op == "stop":
             if delay:
                 speeches.append("Не получилось отложить команду.")
@@ -3265,6 +3269,13 @@ def reply(phrase, follow=False, nn="yandex", person=None, emb=None):
             route = "google"
             log("route %s%s" % (route, (" person %s %.2f" % person) if person else ""))
             maybe_weather_face(text, 6)
+            remember(phrase, asked, text, route, person, time.time() - started)
+            return ok
+        elif outcome[0] == "empty":
+            text = "Google ничего не ответил."
+            route = "google"
+            log("route google empty")
+            ok = speak(text, used)
             remember(phrase, asked, text, route, person, time.time() - started)
             return ok
     if not text and nn == "openai" and route != "web":
