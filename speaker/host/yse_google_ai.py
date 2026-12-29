@@ -287,7 +287,7 @@ def fresh_text(tail, prompt):
 def answer_after(raw, question, before="", prompt=""):
     """Начало ответа — за отдельной строкой запроса, а не за его повтором в ответе."""
     q = folded(question)
-    if len(q) < 2:
+    if not q:
         return ""
     if before and raw.startswith(before + "\n"):
         raw = raw[len(before):]
@@ -716,7 +716,7 @@ class Chat:
             "page": page, "n": n, "job": None, "question": "", "users": [],
             "before": "", "prompt": "", "packed": "", "deadline": 0.0, "mode": "",
             "last": "", "stable": 0, "emitted": "", "t0": 0.0, "typed": False,
-            "previous": "",
+            "searched": False, "previous": "",
         }
 
     def _bind(self, slot):
@@ -760,12 +760,14 @@ class Chat:
         slot["job"] = None
         slot["mode"] = ""
         slot["typed"] = False
+        slot["searched"] = False
 
     def _begin_search(self, slot):
         self._bind(slot)
         prompt = slot["prompt"]
         quoted = urllib.parse.quote(prompt)
         log("search p%d" % slot["n"])
+        slot["searched"] = True
         try:
             if len(quoted) > 1800:
                 self.page.goto("https://www.google.com/search?hl=ru&gl=ru&udm=50",
@@ -838,6 +840,7 @@ class Chat:
             slot["mode"] = "settle"
             slot["deadline"] = time.time() + 0.2
             slot["typed"] = True
+            slot["searched"] = False
             return True
         self._begin_search(slot)
         return True
@@ -855,6 +858,9 @@ class Chat:
             pass
         if slot["job"] is None:
             return
+        if slot["job"].get("cancel"):
+            self._fail(slot, "empty")
+            return
         if slot["mode"] == "settle":
             if time.time() < slot["deadline"]:
                 return
@@ -867,7 +873,7 @@ class Chat:
             return
         # Поток формируем только из видимого ответа. Сетевые блоки содержат также JS и интерфейс.
         if time.time() > slot["deadline"]:
-            if slot["typed"] and not slot["emitted"] and not slot["last"]:
+            if slot["typed"] and not slot["searched"] and not slot["emitted"] and not slot["last"]:
                 log("follow empty p%d, search" % slot["n"])
                 slot["prompt"] = slot["packed"] or slot["prompt"]
                 self._begin_search(slot)
@@ -957,6 +963,13 @@ def worker():
             pass
         still = []
         for job in pending:
+            if job.get("cancel"):
+                if not job["done"].is_set():
+                    job["out"] = job.get("out") or "Google не успел ответить."
+                    if job.get("stream"):
+                        job["chunks"].put(None)
+                    job["done"].set()
+                continue
             try:
                 if not chat.submit(job):
                     still.append(job)
@@ -1022,6 +1035,7 @@ class Handler(BaseHTTPRequestHandler):
             "out": "",
             "stream": stream,
             "chunks": queue.Queue(),
+            "cancel": False,
         }
         jobs.put(job)
         if stream:
@@ -1035,6 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     item = job["chunks"].get(timeout=WAIT_S + 12)
                 except queue.Empty:
+                    job["cancel"] = True
                     item = "Google не успел ответить."
                     self.wfile.write(self._sse_delta(item))
                     self.wfile.write(b"data: [DONE]\n\n")
@@ -1048,6 +1063,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             return
         if not job["done"].wait(WAIT_S + 12):
+            job["cancel"] = True
             self.send_json(200, completion("Google не успел ответить."))
             return
         self.send_json(200, completion(job["out"]))
