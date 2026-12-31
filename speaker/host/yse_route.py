@@ -512,6 +512,10 @@ def music_request(text):
         return "likes", ""
     if body in ("музыку", "музыка", "яндекс музыку", "мою волну", "моя волна", "волну"):
         return "wave", ""
+    # «Радио юнистар» — эфир станции, не поиск одноимённого трека.
+    if re.search(r"\b(?:радио|радиостанци\w*)\b", body):
+        name = re.sub(r"\b(?:радио|радиостанци\w*|fm|фм)\b", " ", body)
+        return "radio", " ".join(name.split())
     playlist = re.fullmatch(r"(?:мой )?плейлист(?: (.+))?", body)
     if playlist:
         title = playlist[1] or ""

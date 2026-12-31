@@ -969,6 +969,8 @@ def music_now_text():
     artist = (data.get("artist") or "").strip()
     if data.get("state") not in ("play", "pause") or not (title or artist):
         return "Сейчас ничего не играет."
+    if data.get("kind") == "radio":
+        return "Сейчас играет %s." % (title or artist)
     if artist and title:
         return "Сейчас играет %s, %s." % (artist, title)
     return "Сейчас играет %s." % (title or artist)
@@ -1049,6 +1051,10 @@ def music_answer(kind, text, person=None, url=None):
         return "Не получилось оценить трек."
     if error == "playlist_missing":
         return "Такого плейлиста в коллекции нет."
+    if error == "radio_name":
+        return "Какую радиостанцию включить?"
+    if error == "radio_missing":
+        return "Такую радиостанцию не нашла."
     if error == "в списке пусто":
         return "В этом плейлисте нет доступных треков."
     if error == "service":

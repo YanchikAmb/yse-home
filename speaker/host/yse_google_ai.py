@@ -23,8 +23,6 @@ VNC_PORT = int(os.environ.get("YSE_GOOGLE_AI_VNC", "5900"))
 WAIT_S = float(os.environ.get("YSE_GOOGLE_AI_WAIT", "26"))
 FOLLOW_S = float(os.environ.get("YSE_GOOGLE_AI_FOLLOW", "5"))
 PAGES = max(1, int(os.environ.get("YSE_GOOGLE_AI_PAGES", "4")))
-CONTEXT_TTL = 300
-
 jobs = queue.Queue()
 state = {"ready": False, "signed_in": False, "problem": "браузер ещё запускается", "vnc": ""}
 state_lock = threading.Lock()
@@ -829,8 +827,8 @@ class Chat:
         slot["last"] = ""
         slot["stable"] = 0
         self._bind(slot)
-        follow = (speaker and speaker == slot["owner"] and slot["last_done"]
-                  and time.time() - slot["last_done"] < CONTEXT_TTL)
+        # Чат колонки не сбрасывается по паузе: тот же владелец продолжает ту же страницу.
+        follow = bool(speaker and speaker == slot["owner"] and slot["last_done"])
         slot["before"] = self.extract() if slot["last_done"] else ""
         slot["owner"] = speaker
         if follow and "udm=50" in (self.page.url or "") and self.type_follow(question, slot):

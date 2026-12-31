@@ -77,6 +77,7 @@ player = {
     "follow": "",
     "started": 0.0,
     "thread": None,
+    "url": "",
 }
 WAVE = "user:onyourwave"
 mark_lock = threading.Lock()
@@ -569,6 +570,8 @@ def classify_phrase(body, rows):
         return "likes", "", "Мне нравится"
     if mode == "wave":
         return "wave", WAVE, "Моя волна"
+    if mode == "radio":
+        return "radio", value, value
     if mode == "chart":
         return "chart", "", "Чарт"
     if mode == "playlist":
@@ -2208,11 +2211,317 @@ def typed_search(person_id, mode, query, choices=None):
     return False, "", "не нашёл"
 
 
+RADIO_DROP = {"радио", "радиостанция", "радиостанции", "радиостанцию", "fm", "фм", "radio", "station"}
+_radio_cache = {"at": 0.0, "region": "", "rows": []}
+
+
+def radio_norm(text):
+    text = folded(text)
+    text = re.sub(r"[^0-9a-zа-я\s-]", " ", text)
+    words = [word for word in text.replace("-", " ").split() if word not in RADIO_DROP]
+    return " ".join(words)
+
+
+def radio_forms(text):
+    base = radio_norm(text)
+    forms = {base, latin_query(base), latin_query(base).replace(" ", "")}
+    compact = radio_norm(latin_query(base))
+    if compact:
+        forms.add(compact)
+        forms.add(compact.replace(" ", ""))
+    return {item for item in forms if item}
+
+
+def radio_score(query, name, slug=""):
+    wanted = radio_forms(query)
+    known = radio_forms(name) | radio_forms((slug or "").replace("-", " "))
+    if not wanted or not known:
+        return 0
+    if wanted & known:
+        return 3
+    for left in wanted:
+        for right in known:
+            if len(left) >= 4 and len(right) >= 4 and (left in right or right in left):
+                return 2
+    return 0
+
+
+def radio_best(query, rows, name_key="name", slug_key="slug"):
+    best = None
+    score = 0
+    for row in rows or []:
+        current = radio_score(query, row.get(name_key) or "", row.get(slug_key) or "")
+        if current > score:
+            best, score = row, current
+    return best if score else None
+
+
+def radio_json(url, token="", timeout=12):
+    headers = {"Accept": "application/json", "User-Agent": "yse-home/1.0"}
+    if token:
+        headers["Authorization"] = "OAuth " + token
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def yandex_radio_region(token):
+    try:
+        data = radio_json("https://api.music.yandex.net/radio/v1/user/region", token)
+    except (OSError, ValueError, TypeError):
+        return "osinniki"
+    if isinstance(data, dict):
+        region = data.get("region") if isinstance(data.get("region"), dict) else data
+        slug = str((region or {}).get("slug") or data.get("slug") or "")
+        if slug:
+            return slug
+    return "osinniki"
+
+
+def yandex_radio_stations(token):
+    now = time.time()
+    region = yandex_radio_region(token)
+    if _radio_cache["rows"] and _radio_cache["region"] == region and now - _radio_cache["at"] < 600:
+        return _radio_cache["rows"]
+    rows = []
+    cont = ""
+    for _page in range(12):
+        url = "https://api.music.yandex.net/radio/v1/stations?userRegion=%s" % urllib.parse.quote(region)
+        if cont:
+            url += "&continueFrom=%s" % urllib.parse.quote(cont)
+        data = radio_json(url, token)
+        rows.extend(data.get("stations") or data.get("items") or [])
+        if not data.get("hasNext"):
+            break
+        cont = data.get("continueFrom") or ""
+        if not cont:
+            break
+    _radio_cache.update(at=now, region=region, rows=rows)
+    return rows
+
+
+def yandex_radio_stream(token, station):
+    region = _radio_cache.get("region") or yandex_radio_region(token)
+    slug = station.get("slug") or ""
+    stream = station.get("userDefaultStreamSlug") or ""
+    if not stream:
+        streams = station.get("streams") or []
+        stream = (streams[0] or {}).get("slug") if streams else ""
+    if not slug or not stream:
+        detail = radio_json(
+            "https://api.music.yandex.net/radio/v1/stations/%s?userRegion=%s"
+            % (urllib.parse.quote(slug), urllib.parse.quote(region)),
+            token,
+        )
+        stream = detail.get("userDefaultStreamSlug") or stream
+        slug = detail.get("slug") or slug
+    if not slug or not stream:
+        return ""
+    data = radio_json(
+        "https://api.music.yandex.net/radio/v1/stations/%s/streams/%s/url?userRegion=%s"
+        % (urllib.parse.quote(slug), urllib.parse.quote(stream), urllib.parse.quote(region)),
+        token,
+    )
+    return str(data.get("url") or "")
+
+
+def hls_candidates(url):
+    found = []
+    for item in (url,):
+        if item and item not in found:
+            found.append(item)
+    path = urllib.parse.urlparse(url or "")
+    if path.path.endswith(".m3u8"):
+        folder = path.path.rsplit("/", 1)[0]
+        for name in ("master.m3u8", "hi.m3u8"):
+            alt = urllib.parse.urlunparse((path.scheme, path.netloc, folder + "/" + name, "", "", ""))
+            if alt not in found:
+                found.append(alt)
+    return found
+
+
+def stream_alive(url):
+    if not url or not url.startswith("http"):
+        return False
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            head = resp.read(64)
+    except (OSError, ValueError):
+        return False
+    if not head:
+        return False
+    text = head.lstrip()[:15].lower()
+    if text.startswith(b"<!doctype") or text.startswith(b"<html") or text.startswith(b"{") or text.startswith(b"["):
+        return False
+    return True
+
+
+def playable_stream(url):
+    for candidate in hls_candidates(url):
+        if stream_alive(candidate):
+            return candidate
+    return ""
+
+
+def radio_browser_rows(query):
+    rows = []
+    seen = set()
+    for name in search_names(query):
+        url = "https://de1.api.radio-browser.info/json/stations/search?limit=20&hidebroken=false&name=%s" % (
+            urllib.parse.quote(name)
+        )
+        try:
+            found = radio_json(url, timeout=10)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(found, list):
+            continue
+        for row in found:
+            key = row.get("stationuuid") or row.get("url")
+            if key and key not in seen:
+                seen.add(key)
+                rows.append(row)
+    local = [row for row in rows if str(row.get("countrycode") or "").upper() == "BY"]
+    pool = local or rows
+    pool.sort(key=lambda row: (0 if row.get("lastcheckok") else 1, -(row.get("votes") or 0)))
+    return pool
+
+
+def icecast_stream(homepage, query):
+    host = urllib.parse.urlparse(homepage or "").hostname or ""
+    if not host:
+        return ""
+    try:
+        data = radio_json("http://%s:8000/status-json.xsl" % host, timeout=6)
+    except (OSError, ValueError, TypeError):
+        return ""
+    sources = ((data.get("icestats") or {}).get("source") or [])
+    if isinstance(sources, dict):
+        sources = [sources]
+    best = ""
+    score = 0
+    for source in sources:
+        listen = str(source.get("listenurl") or "")
+        mount = urllib.parse.urlparse(listen).path.strip("/")
+        current = max(
+            radio_score(query, source.get("server_name") or "", mount),
+            radio_score(query, source.get("server_name") or "", ""),
+        )
+        if current > score and stream_alive(listen):
+            best, score = listen, current
+    return best
+
+
+def resolve_radio(person_id, query):
+    """Сначала каталог Яндекс Радио, затем открытый каталог станций. Поиск треков сюда не входит."""
+    token = person_token(person_id)
+    if token:
+        try:
+            station = radio_best(query, yandex_radio_stations(token))
+            if station:
+                url = playable_stream(yandex_radio_stream(token, station))
+                if url:
+                    return station.get("name") or query, url
+        except Exception as exc:
+            log("radio yandex %s" % type(exc).__name__)
+    for row in radio_browser_rows(query):
+        if radio_score(query, row.get("name") or "", "") < 2:
+            continue
+        url = playable_stream(row.get("url_resolved") or row.get("url") or "")
+        if not url:
+            url = icecast_stream(row.get("homepage") or "", query)
+        if url:
+            title = (row.get("name") or query).strip()
+            return title, url
+    return "", ""
+
+
+def radio_loop(gen):
+    while True:
+        with play_lock:
+            if player["gen"] != gen:
+                return
+            url = player.get("url") or ""
+            stopped = player["stopped"]
+        if stopped or not url:
+            return
+        proc = start_stream(url)
+        with play_lock:
+            if player["gen"] != gen:
+                proc.stop()
+                return
+            player["proc"] = proc
+            player["paused"] = False
+            player["stopped"] = False
+            if player.get("ducked"):
+                proc.pause()
+        proc.wait()
+        with play_lock:
+            if player["proc"] is proc:
+                player["proc"] = None
+            if player["gen"] != gen or player["stopped"]:
+                return
+            manual = player["manual"]
+            player["manual"] = False
+        if manual:
+            continue
+        log("radio resume")
+        time.sleep(1)
+
+
+def begin_radio(person_id, title, url):
+    with play_lock:
+        if getattr(request_context, "epoch", request_epoch) != request_epoch:
+            log("player port=%s cancelled=stale" % PORT)
+            return False, ""
+        log("player port=%s begin=radio" % PORT)
+        player["gen"] += 1
+        gen = player["gen"]
+        kill_player()
+        player["tracks"] = []
+        player["pending"] = []
+        player["index"] = 0
+        player["person"] = person_id
+        player["title"] = title
+        player["kind"] = "radio"
+        player["station"] = ""
+        player["batch_id"] = ""
+        player["follow"] = ""
+        player["url"] = url
+        player["paused"] = False
+        player["stopped"] = False
+        player["manual"] = False
+        player["now_title"] = title
+        player["now_artist"] = ""
+        player["now_id"] = ""
+        player["now_mark"] = ""
+        player["lyrics"] = ""
+        thread = threading.Thread(target=radio_loop, args=(gen,), daemon=True)
+        player["thread"] = thread
+    set_active(person_id)
+    thread.start()
+    return True, title
+
+
+def open_radio(person_id, query):
+    if not query:
+        return False, "", "radio_name"
+    title, url = resolve_radio(person_id, query)
+    if not url:
+        log("radio miss %s" % query[:40])
+        return False, "", "radio_missing"
+    log("radio %s" % title[:40])
+    return begin_radio(person_id, title, url) + ("",)
+
+
 def open_phrase(person_id, body, choices=None):
     if yse_route.intent(body) in ("deny", "question") or yse_route.OFF.match(yse_route.command_verb(body)):
         return False, "", "уточните"
     # Для прямых объектов лента и перечень плейлистов не нужны.
-    direct = yse_route.music_request(body)[0] in ("likes", "wave", "chart", "station", "track", "album", "artist")
+    direct = yse_route.music_request(body)[0] in ("likes", "wave", "chart", "station", "track", "album", "artist", "radio")
     rows = [] if direct or phrase_text(body) == "мне нравится" else playlist_rows(person_id)
     if rows is None:
         return False, "", "плейлист не найден"
@@ -2236,6 +2545,8 @@ def open_phrase(person_id, body, choices=None):
         return ok, shown, "" if ok else "в списке пусто"
     if mode == "chart":
         return open_chart(person_id)
+    if mode == "radio":
+        return open_radio(person_id, value)
     if mode == "search":
         return open_search(person_id, value)
     return False, "", "не нашёл"
@@ -2388,7 +2699,7 @@ def ctrl(cmd):
             kill_player()
             player.update(stopped=True, follow="", manual=False, tracks=[], pending=[], index=0,
                           station="", batch_id="", now_id="", now_mark="", now_title="", now_artist="",
-                          lyrics="", title="", kind="", started=0.0)
+                          lyrics="", title="", kind="", started=0.0, url="")
             return True
         if cmd == "restart" and alive:
             player["manual"] = True
